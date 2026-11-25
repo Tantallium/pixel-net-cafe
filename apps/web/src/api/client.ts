@@ -1,0 +1,114 @@
+import { DEFAULT_ROOM_ID } from '@pixel-net-cafe/shared';
+import { useRoomSelection } from '../stores/roomSelection';
+import { z } from 'zod';
+import type { CodexWatchAutoRoomPolicy, SystemSnapshot, PaginatedEventsResponse } from '@pixel-net-cafe/shared';
+import {
+  RoomSchema, RoomSummarySchema, CodexWatcherStatusSchema, CodexWatcherPolicyStatusSchema, CreateRoomRequestSchema, AgentSchema, ApprovalDecisionRequestSchema, ApprovalSchema, CommanderCommandRequestSchema,
+  CommanderGoalStateSchema, CreateTaskRequestSchema, PaginatedEventsResponseSchema, ProviderQuotasStateSchema,
+  RuntimeSettingsSchema, SessionSchema, SteerTaskRequestSchema, SystemSnapshotSchema, TaskDiffSummarySchema,
+  TaskEventsQuerySchema, TaskFileDiffSchema, TaskSchema, UpdateCommanderGoalRequestSchema,
+  UpdateRuntimeSettingsRequestSchema,
+} from '@pixel-net-cafe/protocol';
+
+const credentialKey = 'pixel-net-cafe-local-access';
+export const credentialChanged = 'pixel-net-cafe-credential-changed';
+export function accessToken() {
+  try { return sessionStorage.getItem(credentialKey) ?? ''; }
+  catch { return ''; }
+}
+export function saveAccessToken(value: string) {
+  const token = value.trim();
+  if (token === accessToken()) return;
+  if (token) sessionStorage.setItem(credentialKey, token);
+  else sessionStorage.removeItem(credentialKey);
+  window.dispatchEvent(new Event(credentialChanged));
+}
+
+const key = encodeURIComponent;
+export class ApiRequestError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?: unknown) {
+  const token = accessToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', 'Bearer ' + token);
+  if (body !== undefined) headers.set('Content-Type', 'application/json');
+  const selected = useRoomSelection.getState();
+  const scoped = !/^\/(rooms|codex-watcher|health|quotas)(?:[/?]|$)/.test(path);
+  if (scoped && selected.id !== DEFAULT_ROOM_ID) path += (path.includes('?') ? '&' : '?') + 'roomId=' + key(selected.id);
+  const response = await fetch('/api' + path, {
+    method, cache: 'no-store', headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }).catch(() => { throw new Error('无法连接本地服务'); });
+  if (!response.ok) {
+    if (response.status === 409) {
+      const conflict = await response.json().catch(() => null);
+      if (typeof conflict?.message === 'string' && conflict.message.trim()) throw new ApiRequestError(409, conflict.message);
+    }
+    const errors: Record<number, string> = {
+      400: '请检查填写内容',
+      401: '本地访问令牌缺失或无效，请在系统设置中更新',
+      403: '本地服务拒绝了这项操作',
+      404: '本地服务中找不到这条记录',
+      409: '记录状态已变化，请刷新后重试',
+      503: '本地执行入口暂不可用',
+    };
+    throw new ApiRequestError(response.status, errors[response.status] ?? '本地服务请求失败，请稍后重试');
+  }
+  const parsed = schema.safeParse(await response.json().catch(() => null));
+  if (scoped && useRoomSelection.getState().revision !== selected.revision) throw new Error('房间已切换');
+  if (!parsed.success) throw new Error('本地服务返回的数据格式有误');
+  return parsed.data;
+}
+
+export type EventsQuery = z.input<typeof TaskEventsQuerySchema>;
+export type TaskInput = z.input<typeof CreateTaskRequestSchema>;
+
+function events(path: string, query: EventsQuery) {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(TaskEventsQuerySchema.parse(query))) {
+    if (value !== undefined) params.set(name, String(value));
+  }
+  return request(path + '/events?' + params, PaginatedEventsResponseSchema)
+    .then((page) => page as PaginatedEventsResponse);
+}
+
+export const client = {
+  rooms: () => request('/rooms', RoomSummarySchema.array()),
+  createRoom: (body: z.input<typeof CreateRoomRequestSchema>) =>
+    request('/rooms', RoomSchema, 'POST', CreateRoomRequestSchema.parse(body)),
+  archiveRoom: (id: string) => request('/rooms/' + key(id), RoomSchema, 'DELETE'),
+  scan: () => request('/codex-watcher/scan', CodexWatcherStatusSchema, 'POST', {}),
+  updateWatcherPolicy: (autoRoomPolicy: CodexWatchAutoRoomPolicy) =>
+    request('/codex-watcher/policy', CodexWatcherPolicyStatusSchema, 'PATCH', { autoRoomPolicy }),
+  snapshot: () => request('/snapshot', SystemSnapshotSchema).then(snapshot => snapshot as SystemSnapshot),
+  health: () => request('/health', z.object({ status: z.string(), serverVersion: z.string() })),
+  quotas: () => request('/quotas', ProviderQuotasStateSchema),
+  refreshQuotas: () => request('/quotas/refresh', ProviderQuotasStateSchema, 'POST', {}),
+  agents: () => request('/agents', AgentSchema.array()),
+  tasks: () => request('/tasks', TaskSchema.array()),
+  task: (id: string) => request('/tasks/' + key(id), TaskSchema),
+  agent: (id: string) => request('/agents/' + key(id), AgentSchema),
+  sessions: () => request('/sessions', SessionSchema.array()),
+  approvals: () => request('/approvals', ApprovalSchema.array()),
+  events: (id: string, query: EventsQuery = {}) => events('/tasks/' + key(id), query),
+  sessionEvents: (id: string, query: EventsQuery = {}) => events('/sessions/' + key(id), query),
+  diffSummary: (id: string) => request('/tasks/' + key(id) + '/diff/summary', TaskDiffSummarySchema),
+  diffFile: (id: string, path: string) => request('/tasks/' + key(id) + '/diff/file?path=' + key(path), TaskFileDiffSchema),
+  decide: (id: string, body: z.input<typeof ApprovalDecisionRequestSchema>) =>
+    request('/approvals/' + key(id) + '/decision', ApprovalSchema, 'POST', ApprovalDecisionRequestSchema.parse(body)),
+  runtime: () => request('/settings/runtime', RuntimeSettingsSchema),
+  updateRuntime: (body: z.input<typeof UpdateRuntimeSettingsRequestSchema>) =>
+    request('/settings/runtime', RuntimeSettingsSchema, 'PUT', UpdateRuntimeSettingsRequestSchema.parse(body)),
+  dispatch: (body: TaskInput, commander = false) =>
+    request(commander ? '/commander/dispatch' : '/tasks', TaskSchema, 'POST', CreateTaskRequestSchema.parse(body)),
+  steer: (id: string, instruction: string) =>
+    request('/tasks/' + key(id) + '/steer', TaskSchema, 'POST', SteerTaskRequestSchema.parse({ instruction })),
+  interrupt: (id: string) => request('/tasks/' + key(id) + '/interrupt', TaskSchema, 'POST', {}),
+  retry: (id: string) => request('/tasks/' + key(id) + '/retry', TaskSchema, 'POST', {}),
+  goal: (goal: string) =>
+    request('/commander/goal', CommanderGoalStateSchema, 'POST', UpdateCommanderGoalRequestSchema.parse({ goal })),
+  command: (instruction: string) => request('/commander/command',
+    z.object({ response: z.string(), sessionId: z.string() }), 'POST', CommanderCommandRequestSchema.parse({ instruction })),
+};

@@ -1,0 +1,26 @@
+{
+  "name": "pixel-net-cafe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:server": "npm --workspace @pixel-net-cafe/server run dev",
+    "dev:web": "npm --workspace @pixel-net-cafe/web run dev",
+    "build": "npm run build:packages && npm run build:server && npm run build:web",
+    "build:packages": "npm --workspace @pixel-net-cafe/shared run build && npm --workspace @pixel-net-cafe/protocol run build && npm --workspace @pixel-net-cafe/config run build && npm --workspace @pixel-net-cafe/database run build",
+    "build:server": "npm --workspace @pixel-net-cafe/server run build",
+    "build:web": "npm --workspace @pixel-net-cafe/web run build",
+    "typecheck": "npm --workspaces --if-present run typecheck",
+    "test": "npm --workspaces --if-present run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

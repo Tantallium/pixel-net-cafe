@@ -1,0 +1,78 @@
+import { and, asc, desc, eq, events, getTableColumns, gt, inArray, or, rooms, runtimeSettings, sessions, sql, tasks, type CafeDatabase, type DispatchOptions } from '@pixel-net-cafe/database';
+import { DEFAULT_ROOM_ID, type RuntimeSettings, type Task } from '@pixel-net-cafe/shared';
+import { required } from '../errors.js';
+import { workspace } from '../security/policy.js';
+
+const { request, goalId, ...columns } = getTableColumns(tasks);
+const taskFields = { ...columns, externalSource: sql<string | null>`json_extract(${request}, '$.externalSource')` };
+export type StoredDispatchOptions = DispatchOptions & { externalSource?: string; retryRootId?: string; logicalTaskId?: string };
+export const activeStatuses: Task['status'][] = ['queued', 'starting', 'running', 'waiting'];
+
+export class TaskStore {
+  constructor(readonly db: CafeDatabase, readonly roomId: string = DEFAULT_ROOM_ID) {}
+  get(id: string): Task {
+    return required(this.db.orm.select(taskFields).from(tasks).where(and(eq(tasks.roomId, this.roomId), eq(tasks.id, id))).get(), '任务');
+  }
+  list(activeOnly = false, changedAfter?: number): Task[] {
+    const changed = changedAfter === undefined ? undefined : this.db.orm.select({ id: events.taskId }).from(events)
+      .where(and(gt(events.sequence, changedAfter), eq(events.type, 'status_change')));
+    return this.db.orm.select(taskFields).from(tasks)
+      .where(and(eq(tasks.roomId, this.roomId), activeOnly ? or(inArray(tasks.status, activeStatuses), changed && inArray(tasks.id, changed)) : undefined))
+      .orderBy(desc(tasks.createdAt), desc(sql`rowid`)).all();
+  }
+  visibleSessions(changedAfter?: number) {
+    const changed = changedAfter === undefined ? undefined : this.db.orm.select({ id: events.sessionId }).from(events)
+      .where(and(gt(events.sequence, changedAfter), eq(events.type, 'status_change')));
+    return this.db.orm.select().from(sessions)
+      .where(and(eq(sessions.roomId, this.roomId), or(eq(sessions.status, 'active'), changed && inArray(sessions.id, changed)))).all();
+  }
+  goalProgress(currentGoalId: string | null) {
+    const attempts = this.db.orm.select({ id: tasks.id, title: tasks.title, description: tasks.description,
+      status: tasks.status, createdAt: tasks.createdAt, completedAt: tasks.completedAt, options: tasks.request,
+      thread: sessions.externalSessionId }).from(tasks).leftJoin(sessions, eq(sessions.id, tasks.sessionId))
+      .where(and(eq(tasks.roomId, this.roomId), currentGoalId === null ? sql`${goalId} is null` : eq(goalId, currentGoalId)))
+      .orderBy(desc(sql`tasks.rowid`)).all();
+    const subtasks = new Set<string>();
+    const completed = new Set<string>();
+    const successfulStarts = new Map<string, number>();
+    let updatedAt = 0;
+    for (const attempt of attempts) {
+      updatedAt = Math.max(updatedAt, attempt.completedAt ?? attempt.createdAt);
+      const options: StoredDispatchOptions = attempt.options;
+      if (options.logicalTaskId === undefined && currentGoalId && options.externalSource === 'run-codex') {
+        const key = JSON.stringify([options.workspacePath, options.mode, attempt.title, attempt.description]);
+        if (attempt.status === 'completed')
+          successfulStarts.set(key, Math.max(successfulStarts.get(key) ?? 0, attempt.createdAt));
+        // run-codex startup failures have no thread ID. A matching success must have started after that failure.
+        if (attempt.status === 'failed' && !attempt.thread && attempt.completedAt !== null &&
+            (successfulStarts.get(key) ?? -1) >= attempt.completedAt) continue;
+      }
+      const root = options.logicalTaskId === undefined ? options.retryRootId ?? attempt.id : 'external:' + options.logicalTaskId;
+      subtasks.add(root);
+      if (attempt.status === 'completed') completed.add(root);
+    }
+    return { total: subtasks.size, completed: completed.size, updatedAt };
+  }
+  queued() {
+    return this.db.orm.select().from(tasks).where(and(eq(tasks.roomId, this.roomId), eq(tasks.status, 'queued')))
+      .orderBy(desc(tasks.priority), asc(tasks.createdAt), asc(sql`rowid`)).all();
+  }
+  options(id: string): StoredDispatchOptions {
+    return required(this.db.orm.select({ request }).from(tasks).where(and(eq(tasks.roomId, this.roomId), eq(tasks.id, id))).get(), '任务').request;
+  }
+  session(id: string) {
+    return required(this.db.orm.select().from(sessions).where(and(eq(sessions.roomId, this.roomId), eq(sessions.id, id))).get(), '会话');
+  }
+  settings(): RuntimeSettings {
+    const { singleton, ...settings } = this.db.orm.select().from(runtimeSettings).get()!;
+    const room = required(this.db.orm.select().from(rooms).where(eq(rooms.id, this.roomId)).get(), '房间');
+    const defaultWorkspace = room.autoManaged ? room.workerSettings?.defaultWorkspace ?? settings.defaultWorkspace : room.workspacePath;
+    return { ...settings, ...room.workerSettings, maxConcurrency: room.maxConcurrency, defaultWorkspace,
+      updatedAt: Math.max(settings.updatedAt, room.updatedAt) };
+  }
+  executionWorkspace(candidate?: string | null) {
+    const room = required(this.db.orm.select().from(rooms).where(eq(rooms.id, this.roomId)).get(), '房间');
+    const root = room.autoManaged ? workspace(this.settings().defaultWorkspace, room.workspacePath) : room.workspacePath;
+    return workspace(root, candidate ?? '.');
+  }
+}
