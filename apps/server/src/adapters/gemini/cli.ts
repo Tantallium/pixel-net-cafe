@@ -20,7 +20,7 @@ const reportedText = (value: unknown) => typeof value === 'string' && value.trim
 export async function runGemini(exe: string, args: string[], cwd: string, prompt: string, signal: AbortSignal) {
   signal.throwIfAborted();
   const supervisor = new URL('../../../scripts/worker-supervisor.mjs', import.meta.url);
-  const proc = fork(supervisor, [], { cwd, env: childEnvironment(), silent: true, execArgv: [] });
+  const proc = fork(supervisor, [], { cwd, env: childEnvironment(), silent: true, windowsHide: true, execArgv: [] });
   return new Promise<string>((resolve, reject) => {
     let failure: Error | undefined;
     function stop(error: Error) {

@@ -61,7 +61,7 @@ async function readAntigravityQuota(signal: AbortSignal): Promise<QuotaReading |
     ...(process.platform === 'win32' && process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'agy', 'bin', executable)] : []),
     join(homedir(), '.local', 'bin', executable),
   ].find(path => existsSync(path));
-  const env = childEnvironment();
+  const env = childEnvironment({ AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
   delete env.GEMINI_API_KEY;
   delete env.GOOGLE_API_KEY;
   delete env.GOOGLE_GEMINI_BASE_URL;

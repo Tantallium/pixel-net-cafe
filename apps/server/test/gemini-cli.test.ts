@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { fork } from 'node:child_process';
 import { join } from 'node:path';
 import { runGemini } from '../src/adapters/gemini/cli.js';
 import { fileURLToPath } from 'node:url';
@@ -7,10 +8,16 @@ import { expect, it, vi } from 'vitest';
 import { setup } from './helpers.js';
 import { project } from './wave2-fixtures.js';
 
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, fork: vi.fn(actual.fork) };
+});
+
 it('persists a reported Gemini session, dispatches through the scheduler and reports missing runtime fields', async () => {
   const config = { ...project(), geminiEntry:fileURLToPath(new URL('./fixtures/gemini-cli.mjs',import.meta.url)) };
   const s = await setup({ config });
   const first = await s.ok<any>('POST','/commander/command',{instruction:'dispatch'});
+  expect(fork).toHaveBeenCalledWith(expect.any(URL), [], expect.objectContaining({ silent: true, windowsHide: true, execArgv: [] }));
   expect(first.result.title).toBe('from commander');
   await expect.poll(() => s.manager.store.get(first.result.id).status).toBe('running');
   expect(first.workers[0].currentTaskId).toBe(first.result.id);

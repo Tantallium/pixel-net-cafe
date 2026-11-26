@@ -36,6 +36,7 @@ it('asks the installed Antigravity CLI for real Gemini windows when Code Assist 
     ],
   });
   expect(execFile).toHaveBeenCalledWith(expect.stringMatching(/agy(?:\.exe)?$/), ['--print', '/usage', '--output-format', 'json'],
-    expect.objectContaining({ env: expect.not.objectContaining({ GEMINI_API_KEY: expect.anything() }), windowsHide: true }), expect.any(Function));
+    expect.objectContaining({ env: expect.objectContaining({ AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }), windowsHide: true }), expect.any(Function));
+  expect(vi.mocked(execFile).mock.calls[0]?.[2]).toMatchObject({ env: expect.not.objectContaining({ GEMINI_API_KEY: expect.anything() }) });
   expect(stdin.end).toHaveBeenCalled();
 });
