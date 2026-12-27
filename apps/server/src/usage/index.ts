@@ -123,17 +123,22 @@ export function summarizeUsage(events: Iterable<UsageEvent>, options: { incomple
     const record = raw.type === 'event_msg' ? object(raw.payload) : raw;
     const kind = payload.runtime ?? record.runtime ?? record.type ?? event.type;
     const status = object(payload.task).status ?? payload.status;
-    // The CLI reports this startup notice as an error item before the turn even starts.
-    // Keep it in the timeline, but don't invalidate a reconciled usage record.
-    const notice = event.source === 'codex' && record.type === 'item.completed' && object(record.item).type === 'error'
-      && String(object(record.item).message).startsWith('Under-development features enabled: prefer_mxc. ');
+    const scope = JSON.stringify([event.sessionId, event.taskId]);
+    // Native CLI and bridge startup diagnostics stay in the timeline. They don't
+    // imply a metering gap. Only recognize known messages outside an active turn.
+    const item = object(record.item);
+    const diagnostic = record.type === 'item.completed' && item.type === 'error' ? item.message :
+      record.type === undefined ? payload.message : undefined;
+    const notice = event.type === 'error' && event.source === 'codex' && !streams.get(scope)?.current &&
+      typeof diagnostic === 'string' && (
+        diagnostic.startsWith('Under-development features enabled: prefer_mxc. Under-development features are incomplete and may behave unpredictably.') ||
+        /^Codex is ignoring \d+ unrecognized configuration settings?\. Check for typos or deprecated settings\.(?:\r?\n|$)/.test(diagnostic));
     if ((event.type === 'error' && !notice) || (typeof kind === 'string' && ['turn.failed', 'turn_failed', 'task_failed', 'turn_aborted'].includes(kind))
       || status === 'failed' || status === 'cancelled') partial = true;
     const gemini = kind === 'gemini.completed' || (event.source === 'gemini' && event.type === 'message')
       || (event.type === undefined && record.stats !== undefined);
     const start = kind === 'turn.started' || kind === 'task_started';
     if (!gemini && !start && kind !== 'turn.completed' && kind !== 'task_complete' && kind !== 'token_count') continue;
-    const scope = JSON.stringify([event.sessionId, event.taskId]);
     const identity = event.id ?? event.sequence;
     if (identity !== undefined) {
       const key = JSON.stringify([scope, identity]);

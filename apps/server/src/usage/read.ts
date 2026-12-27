@@ -3,7 +3,7 @@ import type { TaskStore } from '../tasks/store.js';
 import { counts, summarizeUsage, type Counts, type UsageEvent } from './index.js';
 import { cliMeters, matchMeter, threadDelta, type Boundary } from './cli.js';
 
-// Replay pre-upgrade managed CLI receipts in memory. Use only a boundary owned by
+// Replay managed CLI and run-codex receipts in memory. Use only a boundary owned by
 // this room and session. The raw audit trail and the watcher cursor stay untouched.
 function savedBoundary(store: TaskStore, session: string, task: string | null, thread: string) {
   const db = store.db.sqlite;
@@ -21,28 +21,47 @@ async function reconcileCli(store: TaskStore, samples: Row[]) {
   let thread: string | undefined, started = 0;
   const previous = new Map<string, {taskId:string|null; snapshot:Counts}>();
   const cache = new Map<string, Awaited<ReturnType<typeof cliMeters>>>();
+  // One long run can use the full replay allowance. Multiple files share it.
+  const budget = {remaining:8 * 1024 * 1024};
+  async function meters(row:Row, threadId:string) {
+    const key = JSON.stringify([threadId,row.taskId]);
+    if (!cache.has(key) && cache.size < 4 && budget.remaining && store.meter &&
+      store.session(row.sessionId).externalSessionId === threadId) {
+      const boundary = savedBoundary(store,row.sessionId,row.taskId,threadId);
+      cache.set(key,await cliMeters(store.meter,threadId,boundary,budget));
+    }
+    return cache.get(key) ?? [];
+  }
   for (const row of samples) {
     if (row.source !== 'codex' || row.type !== 'status_change') continue;
     const raw = row.rawPayload as {type?:string; thread_id?:string; turn_id?:string; usage?:unknown} | null;
-    const data = row.payload as {runtime?:string; usageScope?:string; resumed?:boolean};
+    const data = row.payload as {runtime?:string; usageScope?:string; resumed?:boolean; usage?:unknown; turnId?:string};
     if (raw?.type === 'thread.started' && data?.runtime === raw.type) {
       thread = raw.thread_id;
       started = row.timestamp;
       continue;
     }
     if (thread && data?.runtime === 'token_count') previous.delete(thread);
+    // The bridge binds the thread to the session, without a thread.started event.
+    // Only reconcile an actual CLI receipt, never an estimate from time or file size.
+    if (store.meter && row.taskId && data?.runtime === 'turn.completed' && data.usage &&
+      !data.usageScope && counts(data.usage).requests === undefined) {
+      const task = store.get(row.taskId);
+      if (task.externalSource === 'run-codex' && task.sessionId === row.sessionId && task.status === 'completed'
+        && task.startedAt != null && !task.resultUnconfirmed) {
+        const id = store.session(row.sessionId).externalSessionId;
+        const match = id && matchMeter(await meters(row,id),data.usage,task.startedAt,row.timestamp,data.turnId);
+        if (match) row.payload = {...data,...match};
+      }
+      continue;
+    }
     if (!thread || raw?.type !== 'turn.completed' || data?.runtime !== raw.type) continue;
     const prior = previous.get(thread);
     previous.set(thread,{taskId:row.taskId,snapshot:counts(raw.usage)});
-    if (data.usageScope === 'turn' || !raw.usage) continue;
-    const key = JSON.stringify([thread,row.taskId]);
-    // Bound old-session replays to four file tails, even across many reused tasks.
-    if (!cache.has(key) && cache.size < 4 && store.meter && store.session(row.sessionId).externalSessionId === thread) {
-      const boundary = savedBoundary(store,row.sessionId,row.taskId,thread);
-      cache.set(key,await cliMeters(store.meter,thread,boundary));
-    }
-    const matched = matchMeter(cache.get(key) ?? [],raw.usage,started,row.timestamp,raw.turn_id);
+    if (!raw.usage || (data.usageScope === 'turn' && counts(data.usage).requests !== undefined)) continue;
+    const matched = matchMeter(await meters(row,thread),raw.usage,started,row.timestamp,data.turnId ?? raw.turn_id);
     if (matched) { row.payload = { ...data,...matched }; continue; }
+    if (data.usageScope === 'turn') continue;
     const resumed = data.resumed ?? (!!prior || !!store.db.sqlite.prepare(`select 1 from events
       where room_id=? and session_id=? and timestamp<? and type='status_change'
         and json_extract(payload,'$.runtime')='thread.started' and json_extract(payload,'$.externalSessionId')=? limit 1`)

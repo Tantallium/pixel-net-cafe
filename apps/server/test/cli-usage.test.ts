@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, statSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { TurnEvents } from '../src/adapters/codex/events.js';
 import { cliMeters, matchMeter, threadDelta } from '../src/usage/cli.js';
+import { summarizeUsage } from '../src/usage/index.js';
 import { setup } from './helpers.js';
 import { fixture } from './wave2-fixtures.js';
 
@@ -27,6 +28,17 @@ function local() {
   const source = {home,boundary:()=>({path,offset:statSync(path).size})};
   return {home,path,add,source};
 }
+
+it('retains the partial flag for real errors and for diagnostics during an active turn',()=>{
+  const diagnostic = (message:string)=>({type:'error',source:'codex',payload:{message},rawPayload:{message}});
+  const config = diagnostic('Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  example');
+  const preview = diagnostic('Under-development features enabled: prefer_mxc. Under-development features are incomplete and may behave unpredictably.');
+  const start = {type:'turn.started'}, done = {type:'turn.completed',usage:{...first,requests:1}};
+  expect(summarizeUsage([config,preview,start,done]).status).toBe('complete');
+  expect(summarizeUsage([start,config,done]).status).toBe('partial');
+  expect(summarizeUsage([diagnostic('connection interrupted'),start,done]).status).toBe('partial');
+  expect(summarizeUsage([config,preview,start,{type:'turn.failed'}]).status).toBe('unknown');
+});
 
 it.each(['live','historical'])('reconciles %s Codex resume receipts without counting a startup notice or the previous turn twice',async mode=>{
   const {source,add} = local();
@@ -91,6 +103,41 @@ it('counts verified distinct responses within one turn and rejects partial, ambi
   expect(matchMeter(perTurn,count(4000,3200,100),0,Date.now(),'C')?.usage).toEqual({...next,requests:1});
   expect(threadDelta(total,first)).toEqual(next);
   for (const snapshot of [undefined,total,count(30000,26000,100)]) expect(threadDelta(total,snapshot)).toEqual({});
+});
+
+it.each([
+  ['full evidence',2,2],
+  ['missing prefix beyond replay budget',9,null],
+  ['different turn',2,null],
+] as const)('reconciles run-codex with %s using its persisted task boundary',async (mode,size,requests)=>{
+  const {source,add,path} = local();
+  const s = await setup();
+  s.rooms.meter = {home:source.home,boundary:()=>undefined};
+  s.rooms.watchBoundary = () => {
+    const st = statSync(path,{bigint:true});
+    return {...source.boundary(),fileKey:[st.dev,st.ino,st.birthtimeNs].join('/')};
+  };
+  const room = s.rooms.create({provider:'codex',name:'bridge'});
+  const suffix = '?roomId='+room.id;
+  const job = await s.ok<{taskId:string;sessionId:string}>('POST','/external-runs/start'+suffix,
+    {title:'long external task',source:'run-codex',externalSessionId:thread,mode:'review'});
+  add('a','resp1',first,first,first);
+  add('a','resp2',next,total,total);
+  const lines = readFileSync(path,'utf8').trimEnd().split('\n');
+  lines.splice(2,0,JSON.stringify({type:'response_item',payload:{text:'x'.repeat(size*1024*1024)}}));
+  writeFileSync(path,lines.join('\n')+'\n');
+  const run = '/external-runs/'+job.taskId;
+  await s.ok('POST',run+'/events'+suffix,{events:[
+    {type:'status_change',payload:{runtime:'turn.started'}},
+    {type:'status_change',payload:{runtime:'turn.completed',usage:total,
+      ...(mode==='different turn' && {turnId:'b'})}},
+  ]});
+  await s.ok('POST',run+'/finish'+suffix,{status:'completed'});
+  const before = s.rooms.scope(room.id).events.latest();
+  const want = {...expected,requests,status:requests ? 'complete' : 'partial'};
+  expect(await s.ok('GET','/tasks/'+job.taskId+'/usage'+suffix)).toEqual(want);
+  expect(await s.ok('GET','/sessions/'+job.sessionId+'/usage'+suffix)).toEqual(want);
+  expect(s.rooms.scope(room.id).events.latest()).toBe(before);
 });
 
 it.each([2000,2500])('applies a %i input budget to measured increments in the supervised worker', async workerInputTokenBudget=>{

@@ -5,22 +5,24 @@ export type Boundary = { path: string; offset: number; fileKey?: string };
 export type MeterSource = { home: string; boundary(thread: string): Boundary | undefined };
 const keys = ['input_tokens','cached_input_tokens','output_tokens','reasoning_output_tokens'] as const;
 type Meter = {
-  id: string; at: number; turn: Counts; thread: Counts; requests: Map<string, Counts>; invalid?: boolean;
+  id: string; firstAt: number; at: number; turn: Counts; thread: Counts; requests: Map<string, Counts>; invalid?: boolean;
 };
 const same = (a: Counts, b: Counts) => keys.every(key => a[key] === b[key]);
 
 // A native exec resume receipt can be a thread snapshot. Read only a bounded tail
 // of the watcher's verified file, and retain no prompt, reply or request ID in events.
-export async function cliMeters(source: MeterSource, thread: string, saved?: Boundary): Promise<Meter[]> {
+export async function cliMeters(source: MeterSource, thread: string, saved?: Boundary,
+  budget = {remaining: 2 * 1024 * 1024}): Promise<Meter[]> {
   try {
     const boundary = saved ?? source.boundary(thread);
-    if (!boundary || !Number.isSafeInteger(boundary.offset) || boundary.offset <= 0) return [];
+    if (!boundary || !Number.isSafeInteger(boundary.offset) || boundary.offset <= 0 || budget.remaining <= 0) return [];
     const { file } = await openRollout(source.home,boundary.path,thread);
     try {
       const st = await file.stat({bigint:true});
       if (st.size < boundary.offset ||
         (boundary.fileKey && boundary.fileKey !== [st.dev,st.ino,st.birthtimeNs].join('/'))) return [];
-      const bytes = Buffer.alloc(Math.min(boundary.offset, 2 * 1024 * 1024));
+      const bytes = Buffer.alloc(Math.min(boundary.offset,budget.remaining));
+      budget.remaining -= bytes.length;
       const from = boundary.offset - bytes.length;
       if ((await file.read(bytes,0,bytes.length,from)).bytesRead !== bytes.length) return [];
       const turns = new Map<string,Meter>();
@@ -34,7 +36,7 @@ export async function cliMeters(source: MeterSource, thread: string, saved?: Bou
         const p = line?.payload, at = Date.parse(line?.timestamp);
         if (line?.type !== 'token_usage_record' || p?.thread_id !== thread || !Number.isFinite(at)
           || typeof p.turn_id !== 'string' || !p.turn_id || p.turn_id.length > 200) continue;
-        const row: Meter = turns.get(p.turn_id) ?? {id:p.turn_id,at,turn:{},thread:{},requests:new Map()};
+        const row: Meter = turns.get(p.turn_id) ?? {id:p.turn_id,firstAt:at,at,turn:{},thread:{},requests:new Map()};
         turns.set(row.id,row);
         const usage = counts(p.usage);
         if (typeof p.response_id !== 'string' || !p.response_id) row.invalid = true;
@@ -61,7 +63,7 @@ export function matchMeter(meters: Meter[], raw: unknown, start: number, end: nu
   const receipt = counts(raw);
   if (receipt.input_tokens === undefined || receipt.output_tokens === undefined) return;
   const matches = (total: Counts) => keys.every(k => receipt[k] === undefined || total[k] === receipt[k]);
-  const candidates = meters.filter(m => m.at >= start && m.at <= end && (!id || m.id === id)
+  const candidates = meters.filter(m => m.firstAt >= start && m.at <= end && (!id || m.id === id)
     && (matches(m.thread) || matches(m.turn)));
   if (candidates.length !== 1) return;
   const row = candidates[0];
