@@ -63,6 +63,30 @@ it.each(['request', 'config', 'environment'])('routes start, events and finish t
   } finally { await listener.close(); }
 });
 
+it('passes numeric CLI usage through the real HTTP bridge once and keeps missing counts unknown', async () => {
+  vi.stubEnv('PIXEL_NET_CAFE_BRIDGE',undefined);
+  const s = await setup();
+  const address = await s.app.listen({host:'127.0.0.1',port:0});
+  const bridge = createNetCafeBridge({config:{netCafeUrl:address}});
+  await bridge.start();
+  const [task] = s.manager.store.list();
+  const waiting = s.rooms.scope().tools.call('wait_for_tasks',{taskIds:[task.id]});
+  bridge.onLine(JSON.stringify({type:'turn.started',turn_id:'audit'}));
+  const receipt = JSON.stringify({type:'turn.completed',turn_id:'audit',usage:{input_tokens:203414,
+    cached_input_tokens:0,output_tokens:119,reasoning_output_tokens:40,unexpected:'never-forward'}});
+  bridge.onLine(receipt);
+  bridge.onLine(receipt);
+  await bridge.finish({status:'completed'});
+  expect(await waiting).toMatchObject({results:[{status:'completed',taskId:task.id}]});
+  const usage = await s.ok('GET','/tasks/'+task.id+'/usage');
+  expect(usage).toEqual({status:'partial',requests:null,inputTokens:203414,cachedInputTokens:0,uncachedInputTokens:203414,
+    outputTokens:119,reasoningOutputTokens:40,cacheHitRate:0});
+  expect(await s.ok('GET','/sessions/'+task.sessionId+'/usage')).toEqual(usage);
+  const other = s.rooms.create({provider:'codex',name:'other'});
+  expect((await s.call('GET','/tasks/'+task.id+'/usage?roomId='+other.id)).statusCode).toBe(404);
+  expect(JSON.stringify(s.events.getEventsAfter(0))).not.toContain('never-forward');
+});
+
 it.each([false, true])('completes both waves across a strict older API (commander metadata: %s)', async (metadata) => {
   vi.stubEnv('PIXEL_NET_CAFE_BRIDGE', undefined);
   const token = randomUUID();

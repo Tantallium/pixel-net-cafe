@@ -22,6 +22,7 @@
 | GET /api/agents、/api/agents/:agentId | 全部长期身份或单个 Agent |
 | GET /api/sessions、/api/sessions/:sessionId | 包含已结束和归档会话的列表或单个 Session |
 | GET /api/tasks、/api/tasks/:taskId | 全部任务或单个 Task，包含已结束任务 |
+| GET /api/tasks/:taskId/usage、/api/sessions/:sessionId/usage | 读取所属房间内的本地用量，字段由 UsageSummarySchema 定义，缺失值为 null |
 | POST /api/tasks、/api/commander/dispatch | CreateTaskRequestSchema，返回 Task。相同优先级按照创建时间及插入顺序执行；指定 Worker 忙时，其任务继续排队。 |
 | POST /api/tasks/:taskId/steer | SteerTaskRequestSchema，将 instruction 交给运行句柄，成功后落消息事件 |
 | POST /api/tasks/:taskId/interrupt | 可带 reason。取消排队任务，或等待执行句柄确认停止再释放席位 |
@@ -72,13 +73,30 @@ Worktree 从创建时的 HEAD 分出任务分支。尚无提交的仓库使用�
 | --- | --- |
 | list_agents | 空对象，返回长期身份列表 |
 | get_agent_status | agentId，返回 Agent |
-| get_agent_events | agentId 或 taskId，可选 beforeSeq、limit、types 数组；返回倒序历史页 |
-| get_agent_progress | agentId 或 taskId，返回最近进度；尚未汇报时返回 unavailable |
-| dispatch_task | 与 POST /api/tasks 相同，返回 Task |
+| get_agent_events | agentId 或 taskId，可选 beforeSeq、limit、types 数组。默认以倒序返回 12 条摘要，每页最多 20 条，省略 rawPayload。显式指定 `detail=full` 可读原记录，默认 1 条 |
+| get_agent_progress | agentId 或 taskId。最近进度的每个列表默认最多 3 项，文本最多 320 字符。可传 `detail=full`，尚未汇报时返回 unavailable |
+| wait_for_tasks | taskIds 必填，可选 mode、timeoutMs。返回 timedOut、pendingTaskIds、results，有待确认任务时附带 unconfirmedTaskIds |
+| dispatch_task | 与 POST /api/tasks 相同，返回 Task。可传 idempotencyKey 防止网络重试重复派单 |
 | steer_agent | agentId 或 taskId，另传 instruction，仅运行中可追加 |
 | interrupt_agent | agentId 或 taskId，可选 reason，返回取消后的 Task |
 | get_agent_diff | agentId 或 taskId，可选 path，分别返回摘要或单文件补丁 |
-| report_commander_goal | goal，可选 completedSubtasks、totalSubtasks，返回目标与历史 |
+| report_commander_goal | goal，可选 completedSubtasks、totalSubtasks。默认返回当前目标、计数、history[0] 和 moreHistory，显式传 `detail=full` 可取全部历史 |
 | request_approval | 与 POST /api/approvals 相同，返回 pending 审批单；老板通过 API-06 决定 |
 
 通过 agentId 定位任务时采用其当前任务。读取历史任务、指定排队任务时使用 taskId。审批依赖 taskId 和实际执行的 agentId。
+
+### 批量等待和重试
+
+派单可选 `idempotencyKey`，去除首尾空格后为 1–128 字符。HTTP 派单也接受 `Idempotency-Key` 请求头。两处都传时必须一致。同一房间内用同一键重发相同派单返回原任务，内容冲突返回 409。新任务使用新键。外部桥仍以 `runKey` 去重。
+
+向 `POST /api/mcp/tools/wait_for_tasks?roomId=room-gemini` 发送同房间 1–32 个不同编号。将示例编号换为派单结果中的 `id` 或桥接返回的 `taskId`。
+
+```json
+{"taskIds":["worker-task-1","worker-task-2"],"mode":"all","timeoutMs":180000}
+```
+
+`all` 为默认，等待全部任务都有结果或待确认标记。`any` 在任一任务有结果或待确认标记时返回。超时范围为 30,000–240,000 毫秒，默认 180,000 毫秒。调用方的传输超时需要留出余量。每次等待只设置一个超时定时器，状态变化通过已提交的事件送达。审批和进度不结束等待。超时返回已有结果和剩余编号，后台不重新派单或再次调用模型。取消 HTTP、发送 stdio `notifications/cancelled`、关闭 stdin 和关闭房间或服务会清理等待监听。单独取消等待不会取消任务。
+
+回执用 `taskId`、`sessionId`、可用的 `turnId` 和事件 `sequence` 对齐。升级前结束的任务可由旧记录生成结果，此时没有回执序号。新回执是店长会话中的 `source=backend`、`type=message`、`payload.role=worker_result`，外层 taskId 为空，原任务编号在 payload 中。重放按房间和 sequence 去重。状态包括 `completed`、`failed`、`cancelled`、`unconfirmed`。原始任务表沿用原生命周期，`resultUnconfirmed=true` 时界面和回执优先显示「结果待确认」。后续监听到同一轮的真实结果时，采用序号更新的回执。
+
+stdio 优先使用 `PIXEL_NET_CAFE_PORT`，未配置时按启动器记录的存活进程和备用端口定位服务，最后回退到 4320。需要凭据时与服务使用同一令牌。

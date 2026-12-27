@@ -254,6 +254,8 @@ it('recovers after an abrupt restart, releases the lease and seat, and ignores l
   });
   expect(state.seats.every(seat => seat.status === 'free')).toBe(true);
   expect(await recovered.ok('GET', '/tasks/' + run.taskId)).toMatchObject({ status: 'failed', errorMessage: expect.stringMatching(/重启/) });
+  expect(await recovered.ok('POST','/mcp/tools/wait_for_tasks',{taskIds:[run.taskId]}))
+    .toMatchObject({unconfirmedTaskIds:[run.taskId],results:[{taskId:run.taskId,status:'unconfirmed'}]});
   expect(await recovered.ok('POST', api + run.taskId + '/events', { events: [] })).toEqual({ ignored: true, accepted: 0 });
   expect(await recovered.ok('POST', api + run.taskId + '/finish', done)).toEqual({ ignored: true, finished: false });
   expect((await recovered.call('POST', '/tasks/' + run.taskId + '/retry')).statusCode).toBe(409);

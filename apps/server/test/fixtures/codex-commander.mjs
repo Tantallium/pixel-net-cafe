@@ -27,7 +27,7 @@ if (['long line', 'stdout budget', 'event budget', 'wait for cancellation'].incl
 emit({ type: 'model.confirmed', actual_model: 'fixture-confirmed', actual_reasoning_effort: 'high' });
 if (instruction === 'confirmed then exit') process.exitCode = 7;
 const legacyReply = ['reply alpha','reply beta'].includes(instruction);
-const text = legacyReply ? instruction : instruction === 'set goal' ? JSON.stringify({ tool: 'report_commander_goal', arguments: { goal: 'GPT 房间目标' } })
+const text = instruction === 'inspect prompt' ? input : legacyReply ? instruction : instruction === 'set goal' ? JSON.stringify({ tool: 'report_commander_goal', arguments: { goal: 'GPT 房间目标' } })
   : instruction === 'sensitive goal' ? JSON.stringify({ tool: 'report_commander_goal', arguments: { goal: 'Bearer synthetic-codex-marker' } })
   : JSON.stringify({ resumed, id, model: args[args.indexOf('-m') + 1], cwd: process.cwd(), home: process.env.CODEX_HOME,
     hasUnlistedCredential: 'FIXTURE_PARTNER_CREDENTIAL' in process.env });

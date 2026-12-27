@@ -6,7 +6,7 @@ import { useEntityStore, useEventStore } from '../stores/domain';
 import { useUiStore } from '../stores/ui';
 import { Timeline } from '../components/workbench/Timeline';
 import { noEvents } from '../components/workbench/events';
-import { dateTime, sessionStatuses, taskStatus } from '../components/data';
+import { dateTime, sessionStatuses, taskLabel } from '../components/data';
 import { Page } from './Page';
 
 export function HistoryPage() {
@@ -54,7 +54,7 @@ export function HistoryPage() {
         </header>
         {sessionTasks.length > 0 && <nav className="replay-tasks" aria-label="关联任务">{sessionTasks.map((task) =>
           <button type="button" className="action" key={task.id} onClick={() => useUiStore.getState().selectTask(task.id, true)}>
-            {task.title} · {taskStatus[task.status]}
+            {task.title} · {taskLabel(task)}
           </button>)}</nav>}
         <SessionTimeline key={selected.id} sessionId={selected.id} />
       </section>}

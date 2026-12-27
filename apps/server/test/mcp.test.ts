@@ -30,7 +30,7 @@ function startStdio(address: URL, roomEnv?: string, args: string[] = []) {
   } };
 }
 
-it.each(['http','stdio'])('executes and rejects each of the ten tools through %s', async transport => {
+it.each(['http','stdio'])('executes and rejects each commander tool through %s', async transport => {
   const s = await setup({ config:project(), token:'local-test' });
   const address = new URL(await s.app.listen({ host:'127.0.0.1', port:0 }));
   const { rpc, close } = startStdio(address);
@@ -72,6 +72,9 @@ it.each(['http','stdio'])('executes and rejects each of the ten tools through %s
       expect(await s.ok('POST','/approvals/'+a.id+'/decision',{decision,idempotencyKey:'owner-choice'})).toMatchObject({status:decision});
     }
     expect(await call('interrupt_agent',{taskId})).toMatchObject({status:'cancelled'});
+    expect(await call('wait_for_tasks',{taskIds:[taskId]})).toMatchObject({
+      timedOut:false,results:[{taskId,status:'cancelled'}],pendingTaskIds:[],
+    });
     expect(await call('get_agent_events',{agentId})).toEqual({items:[],hasMore:false,nextBeforeSeq:null});
     const next = await call('dispatch_task',{title:'follow up',description:'Second task',workerId:agentId});
     await expect.poll(() => s.manager.store.get(next.id).status).toBe('running');
@@ -118,4 +121,68 @@ it('returns protocol errors and ignores notifications without calling the tool',
   expect(await handleRpc('{}',bridge)).toMatchObject({error:{code:-32600}});
   expect(await handleRpc('{"jsonrpc":"2.0","id":1,"method":"unknown"}',bridge)).toMatchObject({error:{code:-32601}});
   expect(await handleRpc('{"jsonrpc":"2.0","method":"notifications/initialized"}',bridge)).toBeUndefined();
+});
+
+it('can cancel a live stdio wait or disconnect while keeping the worker alive', async () => {
+  const s = await setup({token:'local-test'});
+  const address = new URL(await s.app.listen({host:'127.0.0.1',port:0}));
+  const task = await s.create('stdio wait');
+  const base = s.events.listeners.size;
+  const proc = spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('../src/mcp/stdioServer.ts',import.meta.url))],
+    {env:{...process.env,PIXEL_NET_CAFE_ROOM_ID:'room-gemini',PIXEL_NET_CAFE_PORT:address.port,PIXEL_NET_CAFE_TOKEN:'local-test'},
+      windowsHide:true,stdio:['pipe','pipe','inherit']});
+  const stream = createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+  const send = (msg:object) => proc.stdin.write(JSON.stringify({jsonrpc:'2.0',...msg})+'\n');
+  const wait = (id:number) => send({id,method:'tools/call',params:{name:'wait_for_tasks',arguments:{taskIds:[task.id]}}});
+  const closed = once(proc,'close');
+  try {
+    wait(1);
+    await expect.poll(() => s.events.listeners.size,{timeout:8000}).toBe(base+1);
+    send({id:2,method:'ping'});
+    expect(JSON.parse((await stream.next()).value!)).toMatchObject({id:2,result:{}});
+    send({method:'notifications/cancelled',params:{requestId:1}});
+    await expect.poll(() => s.events.listeners.size).toBe(base);
+    wait(3);
+    await expect.poll(() => s.events.listeners.size).toBe(base+1);
+  } finally { proc.stdin.end(); await closed; }
+  await expect.poll(() => s.events.listeners.size).toBe(base);
+  expect(s.manager.store.get(task.id).status).toBe('running');
+}, 20_000);
+
+it('limits routine event and history reads while keeping original records available by explicit request', async () => {
+  const s = await setup();
+  const {tools} = s.rooms.scope();
+  await tools.call('report_commander_goal',{goal:'first'});
+  const summary = await tools.call('report_commander_goal',{goal:'current'});
+  expect(summary).toMatchObject({history:[{id:expect.any(String),goal:'current'}],moreHistory:true});
+  expect(JSON.stringify(summary)).not.toContain('first');
+  expect(await tools.call('report_commander_goal',{goal:'current',detail:'full'})).toMatchObject({history:{length:2}});
+  const {id:taskId} = await s.create('long output');
+  const worker = s.runner.starts[0];
+  const text = 'x'.repeat(4000);
+  for (let i=0;i<26;i++) worker.event('message',{text,output:'audit-only'},{full:'audit-only'});
+  const page = await tools.call('get_agent_events',{taskId,types:['message']}) as any;
+  expect(page.items).toHaveLength(12);
+  expect(page.hasMore).toBe(true);
+  expect(page.items[0]).not.toHaveProperty('rawPayload');
+  expect(page.items[0].payload.text).toHaveLength(320);
+  expect(JSON.stringify(page)).not.toContain('audit-only');
+  const full = await tools.call('get_agent_events',{taskId,types:['message'],beforeSeq:page.nextBeforeSeq,detail:'full'});
+  expect(full).toMatchObject({items:[{payload:{text},rawPayload:{full:'audit-only'}}]});
+  worker.progress({currentGoal:text,blockers:['1','2','3','4'],inProgress:[],completed:[],nextSteps:[]});
+  expect(await tools.call('get_agent_progress',{taskId})).toMatchObject({blockers:['1','2','3']});
+  expect(await tools.call('get_agent_progress',{taskId,detail:'full'})).toMatchObject({currentGoal:text,blockers:{length:4}});
+});
+
+it('drains long HTTP waits before server shutdown', async () => {
+  const s = await setup();
+  const task = await s.create('pending');
+  const address = await s.app.listen({host:'127.0.0.1',port:0});
+  const base = s.events.listeners.size;
+  const pending = fetch(address+'/api/mcp/tools/wait_for_tasks',{method:'POST',
+    headers:{'content-type':'application/json'},body:JSON.stringify({taskIds:[task.id]})});
+  await expect.poll(() => s.events.listeners.size).toBe(base+1);
+  await s.close();
+  expect((await pending).status).toBe(409);
+  expect(s.events.listeners.size).toBe(base);
 });

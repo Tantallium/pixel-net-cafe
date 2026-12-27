@@ -13,7 +13,8 @@ import { ApiError, unavailable } from '../../errors.js';
 import type { TaskStore } from '../../tasks/store.js';
 import type { CommanderAdapter } from './index.js';
 import { childEnvironment } from '../codex/process.js';
-import { definitions } from '../../mcp/tools.js';
+import { commanderAction, commanderPrompt } from '../commanderPrompt.js';
+import { geminiModelStats } from '../../usage/index.js';
 
 const reportedText = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : null;
 
@@ -77,9 +78,7 @@ export class GeminiCliCommander implements CommanderAdapter {
       if (entry !== 'gemini' && !existsSync(entry)) throw unavailable('Gemini CLI');
       const previous = this.store.session(commanderSession).externalSessionId;
       const policy = fileURLToPath(new URL('../../../scripts/commander-policy.toml', import.meta.url));
-      const workers = this.snapshot.read().agents.filter(a => a.role === 'worker');
-      const prompt = JSON.stringify({ instruction: input.instruction, workers, goal: this.snapshot.goal(),
-        tools: definitions, format: '回复文字，或返回单一 JSON 对象 {"tool":工具名,"arguments":参数} 交给后端执行。' });
+      const { prompt, acknowledge } = commanderPrompt(this.events, this.store, this.snapshot, input.instruction);
       const js = /\.[cm]?js$/i.test(entry);
       const args = [...(js ? [entry] : []), '--output-format','json','--admin-policy',policy,
         ...(model ? ['--model', model] : []), ...(previous ? ['--resume',previous] : []), '--prompt','根据标准输入的任务进行调度。'];
@@ -97,13 +96,14 @@ export class GeminiCliCommander implements CommanderAdapter {
           this.claimThread(external);
           this.events.append({ source: 'gemini', type: 'status_change', payload: { session: this.store.session(commanderSession) } });
         }
-        this.events.append({ source: 'gemini', type: 'message', payload: { text: reply.response, externalSessionId: external } });
+        const models = geminiModelStats(reply.stats?.models);
+        this.events.append({ source: 'gemini', type: 'message', payload: { text: reply.response, externalSessionId: external },
+          ...(models && {rawPayload:{stats:{models}}}) });
       });
-      let action;
-      try { action = JSON.parse(reply.response); } catch { /* A text response has no tool call. */ }
-      const result = typeof action?.tool === 'string' && tools ? await tools.call(action.tool, action.arguments) : undefined;
+      const result = await commanderAction(reply.response, tools, signal);
+      acknowledge();
       return redact({ status: 'available', response: reply.response, sessionId: external ?? 'unavailable', result,
-        workers: this.snapshot.read().agents.filter(a => a.role === 'worker') });
+        workers: this.agents.list().filter(a => a.role === 'worker' && a.status !== 'offline') });
     } catch (err) {
       this.events.append({ source: 'gemini', type: 'error', payload: { message: String(err) } });
       if (err instanceof ApiError) throw err;

@@ -60,6 +60,8 @@ export type TaskStatus =
 
 export interface Task {
   roomId?: string;
+  /** The local execution/observation ended without a reliable worker outcome. */
+  resultUnconfirmed?: boolean;
   id: string;
   externalSource?: string | null;
   parentTaskId: string | null;

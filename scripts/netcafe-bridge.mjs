@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const noop = { async start() {}, onLine() {}, async finish() {} };
 const fileName = value => typeof value === 'string' ? basename(value.replaceAll('\\', '/')) : '';
@@ -15,6 +17,12 @@ const batchMs = 250;
 const requestMs = 2500;
 const drainMs = 3000;
 const startOptionalFields = ['runKey', 'logicalTaskId', 'commanderModel', 'commanderReasoningEffort'];
+const usageKeys = ['input_tokens','cached_input_tokens','output_tokens','reasoning_output_tokens','total_tokens','requests'];
+
+function reportedUsage(data) {
+  const pairs = usageKeys.filter(key => Number.isSafeInteger(data?.[key]) && data[key] >= 0).map(key => [key,data[key]]);
+  return pairs.length ? Object.fromEntries(pairs) : undefined;
+}
 
 function warnFailure(stage, error) {
   const reason = error.status ? 'HTTP ' + error.status
@@ -23,12 +31,27 @@ function warnFailure(stage, error) {
   console.warn(`[Net Cafe] ${stage} 上报失败（${reason}）`);
 }
 
+export function launcherPort() {
+  const dir = resolve(fileURLToPath(new URL('../', import.meta.url)), process.env.PIXEL_NET_CAFE_DATA_DIR || 'data');
+  try {
+    const port = readFileSync(resolve(dir, 'web-backend-port.pid'), 'ascii').trim();
+    if (/^1432[0-9]$/.test(port)) {
+      const pid = readFileSync(resolve(dir, 'server.pid'), 'ascii').trim();
+      if (/^[1-9]\d*$/.test(pid)) {
+        process.kill(Number(pid), 0); // Check liveness without sending a signal.
+        return Number(port);
+      }
+    }
+  } catch { /* No live launcher instance. */ }
+  return 4320;
+}
+
 export function createNetCafeBridge({
   request, config, prompt, promptFile, workspace, taskDirectory, sessionId, dryRun,
 } = {}) {
   if (dryRun || process.env.PIXEL_NET_CAFE_BRIDGE === '0') return noop;
   const portText = process.env.PIXEL_NET_CAFE_PORT ?? '';
-  const port = /^\d+$/.test(portText) && +portText > 0 && +portText <= 65535 ? +portText : 4320;
+  const port = /^\d+$/.test(portText) && +portText > 0 && +portText <= 65535 ? +portText : launcherPort();
   const installedUrl = config?.netCafeUrl ?? process.env.PIXEL_NET_CAFE_URL ?? `http://127.0.0.1:${port}`;
   let base;
   try { base = new URL(request?.netCafeUrl ?? installedUrl); } catch { /* Report invalid addresses below. */ }
@@ -180,6 +203,7 @@ export function createNetCafeBridge({
       if (effort) metadata.actualReasoningEffort = effort;
       if (type === 'turn.failed') emit('error', { message: text(event.error?.message, 2000) ?? type });
       if (type.startsWith('turn.')) emit('status_change', { runtime: type,
+        ...(type === 'turn.completed' && {usage:reportedUsage(event.usage ?? fields.usage)}),
         turnId: text(event.turn_id ?? event.turnId ?? event.turn?.id ?? event.params?.turnId, 200) });
     } else if (type === 'error') {
       emit('error', { message: text(event.message ?? event.error?.message, 2000) ?? type });

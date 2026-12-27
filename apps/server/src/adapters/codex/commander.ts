@@ -3,7 +3,7 @@ import type { Config } from '@pixel-net-cafe/config';
 import type { AgentManager } from '../../agents/index.js';
 import { ApiError } from '../../errors.js';
 import type { EventEngine } from '../../events/index.js';
-import { definitions } from '../../mcp/tools.js';
+import { commanderAction, commanderPrompt } from '../commanderPrompt.js';
 import { workspace } from '../../security/policy.js';
 import { redact } from '../../security/redact.js';
 import type { SnapshotService } from '../../routes/snapshot.js';
@@ -59,15 +59,13 @@ export class CodexCliCommander implements CommanderAdapter {
         verifiedModel: (model, effort) => this.agents.setCommanderModel(model?.trim() || this.agents.get(commanderId).modelMetadata.actualModel, effort?.trim() || null),
         progress: report => this.events.append({ source: 'codex', type: 'progress', payload: report }),
       });
-      const prompt = JSON.stringify({ netCafeCommandId: instruction.id, instruction: input.instruction, goal: this.snapshot.goal(), tools: definitions,
-        format: '回复文字，或返回单一 JSON 对象 {"tool":工具名,"arguments":参数} 交给后端执行。' });
+      const { prompt, acknowledge } = commanderPrompt(this.events, this.store, this.snapshot, input.instruction, instruction.id);
       await runSupervised(this.config, cwd, js ? process.execPath : entry, js ? [entry, ...args] : args,
         prompt, true, proc => { child = proc; }, payload => this.events.append({ source: 'codex', type: 'status_change', payload }), turn);
       cancellation.throwIfAborted();
       if (!turn.lastMessage.trim() || !turn.session) throw new Error('Codex 缺少回复或会话编号');
-      let action;
-      try { action = JSON.parse(turn.lastMessage); } catch { /* Plain text reply. */ }
-      const result = typeof action?.tool === 'string' && tools ? await tools.call(action.tool, action.arguments) : undefined;
+      const result = await commanderAction(turn.lastMessage, tools, signal);
+      acknowledge();
       return redact({ status: 'available', response: turn.lastMessage, sessionId: turn.session, result,
         workers: this.agents.list().filter(a => a.role === 'worker') });
     } catch (err) {

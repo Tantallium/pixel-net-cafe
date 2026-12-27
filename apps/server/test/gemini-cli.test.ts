@@ -13,6 +13,18 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, fork: vi.fn(actual.fork) };
 });
 
+it('measures only actual Gemini command receipts, excluding external task announcements', async () => {
+  const geminiEntry = fileURLToPath(new URL('./fixtures/gemini-cli.mjs', import.meta.url));
+  const s = await setup({config:{geminiEntry}});
+  const url = '/sessions/session-commander-gemini/usage';
+  expect(await s.ok('GET',url)).toMatchObject({status:'unknown',requests:null});
+  const job = await s.ok<{taskId:string}>('POST','/external-runs/start',{title:'external'});
+  await s.ok('POST','/external-runs/'+job.taskId+'/finish',{status:'completed'});
+  await s.ok('POST','/commander/command',{instruction:'usage'});
+  expect(await s.ok('GET',url)).toEqual({status:'complete',requests:2,inputTokens:100,cachedInputTokens:75,
+    uncachedInputTokens:25,outputTokens:15,reasoningOutputTokens:5,cacheHitRate:0.75});
+});
+
 it('persists a reported Gemini session, dispatches through the scheduler and reports missing runtime fields', async () => {
   const config = { ...project(), geminiEntry:fileURLToPath(new URL('./fixtures/gemini-cli.mjs',import.meta.url)) };
   const s = await setup({ config });

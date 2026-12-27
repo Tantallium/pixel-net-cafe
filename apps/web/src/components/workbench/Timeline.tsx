@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ChevronRight, ListFilter } from 'lucide-react';
 import type { AgentEvent } from '@pixel-net-cafe/shared';
+import { useUiStore } from '../../stores/ui';
 import { summarize, timeFormat, types as typeLabels } from '../data';
 import { eventGroups, groupEvents, noEvents } from './events';
 import { useEventPages } from './useEventPages';
@@ -66,11 +67,18 @@ function TimelineList({ scope, live, filter }: {
       anchor.current = first ? rows[first.index].key : null;
     });
   };
-  const eventRow = (event: AgentEvent) => <>
-    <time>{timeFormat.format(event.timestamp)}</time>
-    <span className="event-kind" data-type={event.type}>{typeLabels[event.type]}</span>
-    <span className="event-text">{summarize(event)}</span>
-  </>;
+  const eventRow = (event: AgentEvent) => {
+    const data = event.payload as {role?:string;taskId?:unknown} | null;
+    const taskId = event.source === 'backend' && event.type === 'message' && data?.role === 'worker_result'
+      && typeof data.taskId === 'string' ? data.taskId : null;
+    return <>
+      <time>{timeFormat.format(event.timestamp)}</time>
+      <span className="event-kind" data-type={taskId ? 'receipt' : event.type}>{taskId ? '任务回执' : typeLabels[event.type]}</span>
+      <span className="event-text">{summarize(event)}</span>
+      {taskId && <button type="button" className="action receipt-link" onClick={() =>
+        useUiStore.getState().selectTask(taskId,true)}>查看任务</button>}
+    </>;
+  };
   return <>
     <div className="timeline-toolbar">
       <span>{events.length ? '已加载 ' + events.length + ' 条' : '活动记录'}</span>

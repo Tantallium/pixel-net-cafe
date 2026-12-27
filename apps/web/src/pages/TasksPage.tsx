@@ -5,12 +5,12 @@ import { useTaskHistory } from '../api/useRequest';
 import { useEntityStore } from '../stores/domain';
 import { useUiStore } from '../stores/ui';
 import { TaskActions, TaskForm, TaskTree } from '../components/TaskControls';
-import { taskStatus, timeFormat } from '../components/data';
+import { taskLabel, timeFormat } from '../components/data';
 import { Page } from './Page';
 
-const filters: ['all' | TaskStatus, string][] = [
+const filters: ['all' | 'unconfirmed' | TaskStatus, string][] = [
   ['all', '全部'], ['running', '运行中'], ['queued', '排队中'], ['waiting', '等待审批'],
-  ['completed', '已完成'], ['failed', '失败'], ['cancelled', '已取消'],
+  ['completed', '已完成'], ['failed', '失败'], ['cancelled', '已取消'], ['unconfirmed','待确认'],
 ];
 
 export function TasksPage() {
@@ -27,7 +27,7 @@ export function TasksPage() {
     if (aIndex >= 0 && bIndex >= 0) return aIndex - bIndex;
     return b.priority - a.priority || a.createdAt - b.createdAt;
   });
-  const normal = all.filter((task) => task.status !== 'queued' && (scope === 'all' || task.status === scope ||
+  const normal = all.filter((task) => task.status !== 'queued' && (scope === 'all' || (task.resultUnconfirmed ? scope === 'unconfirmed' : task.status === scope) ||
     (scope === 'running' && task.status === 'starting'))).sort((a, b) => b.createdAt - a.createdAt);
   return <Page title="任务中心" icon={ClipboardList} actions={<button className="action primary" aria-expanded={creating}
     onClick={() => setCreating(!creating)}><Plus size={16} />{creating ? '收起派发表单' : '新建任务'}</button>}>
@@ -52,7 +52,7 @@ function TaskRow({ task, queued = false }: { task: Task; queued?: boolean }) {
   const seat = useEntityStore((s) => s.seats.find((item) => item.taskId === task.id && item.status !== 'releasing'));
   return <article className="entity-row task-row">
     <div><strong>{task.title}</strong><p>{task.description}</p><small>{queued ? '优先级 ' + task.priority : seat ? '席位 #' + (seat.slotIndex + 1) : timeFormat.format(task.createdAt)}</small></div>
-    <span className={'state ' + task.status}>{taskStatus[task.status]}</span>
+    <span className={'state ' + task.status}>{taskLabel(task)}</span>
     <TaskActions task={task} />
     <button className="action" type="button" onClick={() => useUiStore.getState().selectTask(task.id)}>打开工作台</button>
   </article>;

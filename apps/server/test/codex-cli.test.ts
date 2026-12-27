@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,41 @@ import { project } from './wave2-fixtures.js';
 import { childEnvironment } from '../src/adapters/codex/process.js';
 import { TurnEvents } from '../src/adapters/codex/events.js';
 import { CodexCliCommander } from '../src/adapters/codex/commander.js';
+import { handleAction } from '../src/adapters/codex/actions.js';
+import type { WorkerContext } from '../src/adapters/codex/index.js';
+
+it('bounds worker reads and lets workers continue without splitting a surrogate pair',async () => {
+  const {defaultWorkspace} = project();
+  const content = 'x'.repeat(15999)+'🖥️中文末尾';
+  writeFileSync(join(defaultWorkspace,'sample.txt'),content);
+  const ctx = {event:vi.fn(),ready:vi.fn(),options:{mode:'review'}} as unknown as WorkerContext;
+  const read = (offset:number) => handleAction(JSON.stringify({pncAction:{op:'read',path:'sample.txt',offset}}),ctx,
+    defaultWorkspace,new AbortController().signal,vi.fn(),vi.fn());
+  expect(await read(0)).toContain('offset=15999');
+  expect(await read(15999)).toBe('🖥️中文末尾');
+  expect(JSON.stringify((ctx.event as ReturnType<typeof vi.fn>).mock.calls)).not.toContain('中文末尾');
+});
+
+it.each([
+  ['budget turns',{workerTurnBudget:1},'approved',1],
+  ['budget tokens',{workerInputTokenBudget:1000},'rejected',1],
+  ['repeat',{workerRepeatLimit:3},'rejected',3],
+] as const)('pauses before continuing on %s and respects the decision', async (title,limits,decision,count) => {
+  const config = {...project(),...limits};
+  writeFileSync(join(config.defaultWorkspace,'repeat.txt'),'repeat-marker');
+  const s = await setup({config,production:true});
+  await s.ok('PUT','/settings/runtime',{worktreeIsolationEnabled:false});
+  const task = await s.create(title);
+  await vi.waitFor(()=>expect(s.manager.store.get(task.id).status).toBe('waiting'),{timeout:12000});
+  const [approval] = (await s.snapshot()).pendingApprovals;
+  expect(approval.reasonCode).toBe('worker_budget');
+  const starts = () => s.events.getTaskEvents(task.id).items.filter(e => (e.payload as any).runtime === 'turn.started');
+  expect(starts()).toHaveLength(count);
+  const waiting = s.rooms.scope().tools.call('wait_for_tasks',{taskIds:[task.id]});
+  await s.ok('POST','/approvals/'+approval.id+'/decision',{decision,idempotencyKey:'continue'});
+  expect(await waiting).toMatchObject({results:[{status:decision==='approved'?'completed':'failed'}]});
+  expect(starts()).toHaveLength(count + Number(decision==='approved'));
+},20000);
 
 it('only inherits allowlisted CLI environment variables', () => {
   const keys = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'ANTHROPIC_API_KEY', 'PIXEL_NET_CAFE_TOKEN',

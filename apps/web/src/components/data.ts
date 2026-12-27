@@ -1,11 +1,12 @@
 import { ApprovalSchema } from '@pixel-net-cafe/protocol';
-import type { AgentEvent, AgentStatus, TaskStatus } from '@pixel-net-cafe/shared';
+import type { AgentEvent, AgentStatus, Task, TaskStatus } from '@pixel-net-cafe/shared';
 import { useEntityStore, useEventStore } from '../stores/domain';
 import type { Target } from '../stores/ui';
 
 export const taskStatus: Record<TaskStatus, string> = {
   queued: '排队中', starting: '启动中', running: '运行中', waiting: '等待审批', completed: '已完成', failed: '失败', cancelled: '已取消',
 };
+export const taskLabel = (task: Task) => task.resultUnconfirmed ? '结果待确认' : taskStatus[task.status];
 export const agentStatus: Record<AgentStatus, string> = {
   idle: '待命', starting: '启动中', running: '运行中', waiting: '待审批', error: '出错', offline: '离线',
 };

@@ -7,7 +7,7 @@ import {
   CommanderGoalStateSchema, CreateTaskRequestSchema, PaginatedEventsResponseSchema, ProviderQuotasStateSchema,
   RuntimeSettingsSchema, SessionSchema, SteerTaskRequestSchema, SystemSnapshotSchema, TaskDiffSummarySchema,
   TaskEventsQuerySchema, TaskFileDiffSchema, TaskSchema, UpdateCommanderGoalRequestSchema,
-  UpdateRuntimeSettingsRequestSchema,
+  UpdateRuntimeSettingsRequestSchema, UsageSummarySchema,
 } from '@pixel-net-cafe/protocol';
 
 const credentialKey = 'pixel-net-cafe-local-access';
@@ -29,9 +29,10 @@ export class ApiRequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?: unknown) {
+async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?: unknown, dispatchKey?: string) {
   const token = accessToken();
   const headers = new Headers();
+  if (dispatchKey) headers.set('Idempotency-Key',dispatchKey);
   if (token) headers.set('Authorization', 'Bearer ' + token);
   if (body !== undefined) headers.set('Content-Type', 'application/json');
   const selected = useRoomSelection.getState();
@@ -89,6 +90,7 @@ export const client = {
   agents: () => request('/agents', AgentSchema.array()),
   tasks: () => request('/tasks', TaskSchema.array()),
   task: (id: string) => request('/tasks/' + key(id), TaskSchema),
+  usage: (scope: 'tasks' | 'sessions', id: string) => request('/' + scope + '/' + key(id) + '/usage', UsageSummarySchema),
   agent: (id: string) => request('/agents/' + key(id), AgentSchema),
   sessions: () => request('/sessions', SessionSchema.array()),
   approvals: () => request('/approvals', ApprovalSchema.array()),
@@ -101,8 +103,11 @@ export const client = {
   runtime: () => request('/settings/runtime', RuntimeSettingsSchema),
   updateRuntime: (body: z.input<typeof UpdateRuntimeSettingsRequestSchema>) =>
     request('/settings/runtime', RuntimeSettingsSchema, 'PUT', UpdateRuntimeSettingsRequestSchema.parse(body)),
-  dispatch: (body: TaskInput, commander = false) =>
-    request(commander ? '/commander/dispatch' : '/tasks', TaskSchema, 'POST', CreateTaskRequestSchema.parse(body)),
+  dispatch: (body: TaskInput, commander = false) => {
+    // Older running backends can ignore the header while retaining their strict JSON schema.
+    const {idempotencyKey, ...input} = CreateTaskRequestSchema.parse(body);
+    return request(commander ? '/commander/dispatch' : '/tasks', TaskSchema, 'POST', input, idempotencyKey);
+  },
   steer: (id: string, instruction: string) =>
     request('/tasks/' + key(id) + '/steer', TaskSchema, 'POST', SteerTaskRequestSchema.parse({ instruction })),
   interrupt: (id: string) => request('/tasks/' + key(id) + '/interrupt', TaskSchema, 'POST', {}),

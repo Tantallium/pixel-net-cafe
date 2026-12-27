@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { filePath, workspace } from '../security/policy.js';
 import { WorktreeManager } from '../worktree/index.js';
@@ -17,12 +17,14 @@ import { EventEngine } from '../events/index.js';
 import type { SnapshotService } from '../routes/snapshot.js';
 import { SeatManager } from '../seats/index.js';
 import { TaskStore, type StoredDispatchOptions } from './store.js';
+import { notifyCommander } from './results.js';
+import { codexTokenInfo } from '../usage/index.js';
 
 type Request = z.infer<typeof CreateTaskRequestSchema>;
 type ExternalStart = z.infer<typeof ExternalRunStartRequestSchema>;
 type ExternalEvents = z.infer<typeof ExternalRunEventsRequestSchema>;
 type ExternalFinish = z.infer<typeof ExternalRunFinishRequestSchema>;
-type Result = { status: 'failed' | 'completed' | 'cancelled'; message?: string };
+type Result = { status: 'failed' | 'completed' | 'cancelled'; message?: string; unconfirmed?: boolean };
 type Execution = { handle: WorkerHandle; stopping: boolean; settled?: Result };
 
 function pidAlive(pid: number) {
@@ -89,7 +91,7 @@ export class TaskManager {
       for (const task of lost) {
         if (resumable.has(task.id) || ((task.request as StoredDispatchOptions).externalSource === 'codex-watch' &&
             watcher && !watcher.managesWatchTask(task.id))) continue;
-        this.finish(task.id, { status: 'failed', message: (task.request as StoredDispatchOptions).externalSource
+        this.finish(task.id, { status: 'failed', unconfirmed:true, message: (task.request as StoredDispatchOptions).externalSource
         ? '服务重启，外部运行同步已断开' : '服务重启，执行句柄已失联' }, false);
         reportRecovery = true;
       }
@@ -104,6 +106,17 @@ export class TaskManager {
   }
   create(input: Request, retry?: { goalId: string | null; rootId: string }): Task {
     if (this.closing) throw new ApiError(409, 'CONFLICT', '房间正在关闭');
+    const dispatchKey = !retry && input.idempotencyKey;
+    const fingerprint = dispatchKey && createHash('sha256').update(JSON.stringify({...input,idempotencyKey:undefined})).digest('hex');
+    if (dispatchKey) {
+      const existing = this.store.db.sqlite.prepare(`select id, json_extract(request,'$.dispatchFingerprint') fingerprint
+        from tasks where room_id=? and json_extract(request,'$.dispatchKey')=? limit 1`)
+        .get(this.store.roomId,dispatchKey) as {id:string;fingerprint:string} | undefined;
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) throw new ApiError(409,'CONFLICT','派单幂等键已用于其他任务内容');
+        return this.store.get(existing.id);
+      }
+    }
     const defaults = this.store.settings();
     let workerId = input.workerId ?? null;
     const session = input.sessionId != null ? this.store.session(input.sessionId) : undefined;
@@ -117,6 +130,7 @@ export class TaskManager {
     if (input.parentTaskId != null) this.store.get(input.parentTaskId);
     const workspacePath = this.store.executionWorkspace(input.workspacePath ?? session?.workspacePath);
     const request: StoredDispatchOptions = { workerId, sessionId: session?.id ?? null, workspacePath, mode: input.mode,
+      ...(dispatchKey && fingerprint && { dispatchKey, dispatchFingerprint:fingerprint }),
       ...(retry && { retryRootId: retry.rootId }),
       requestedModel: input.requestedModel ?? defaults.defaultWorkerModel,
       requestedReasoningEffort: input.requestedReasoningEffort ?? defaults.defaultWorkerReasoningEffort };
@@ -278,6 +292,7 @@ export class TaskManager {
     this.events.append({ taskId: id, ...(task.workerId && task.sessionId ? { agentId: task.workerId, sessionId: task.sessionId } : {}),
       type: 'status_change', payload: { task, agent: task.workerId ? this.agents.get(task.workerId) : null,
         session: task.sessionId ? this.store.session(task.sessionId) : null } });
+    return task;
   }
   private finish(id: string, result: Result, updateCommander = true) {
     this.events.atomic(() => {
@@ -302,7 +317,8 @@ export class TaskManager {
             .run(receipt?.turn ?? null,count,id);
         }
       }
-      this.orm.update(tasks).set({ status: result.status, errorMessage: result.message ?? null, completedAt: now })
+      this.orm.update(tasks).set({ status: result.status, errorMessage: result.message ?? null, completedAt: now,
+        ...(result.unconfirmed && {request:sql`json_set(${tasks.request},'$.resultUnconfirmed',1)`}) })
         .where(eq(tasks.id, id)).run();
       if (task.sessionId && task.workerId) {
         const metadata = this.agents.get(task.workerId).modelMetadata;
@@ -321,7 +337,8 @@ export class TaskManager {
       this.approvals.expire(id);
       if (result.status === 'failed') this.events.append({ taskId: id, ...(task.workerId && task.sessionId ? { agentId: task.workerId, sessionId: task.sessionId } : {}),
         type: 'error', payload: { message: result.message } });
-      this.status(id);
+      const terminal = this.status(id);
+      notifyCommander(this.events, terminal);
       if (updateCommander) {
         this.reportGoal();
         if (task.externalSource !== 'codex-watch') this.agents.releaseCommander('task:' + id, task.externalSource ? this.events.room.provider : 'backend');
@@ -497,7 +514,7 @@ export class TaskManager {
   sweepExternalPids() {
     for (const [id, pid] of [...this.externalPids]) {
       if (!pidAlive(pid)) {
-        this.finishExternal(id, { status: 'cancelled', message: '外部启动进程已退出，自动回收席位' });
+        this.finishExternal(id, { status: 'cancelled', unconfirmed:true, message: '外部启动进程已退出，自动回收席位' });
       }
     }
     if (this.externalPids.size === 0 && this.externalWatch) {
@@ -533,7 +550,10 @@ export class TaskManager {
       }
       for (const item of input.events ?? []) {
         const data = item.payload;
-        const payload = item.type === 'status_change' ? { runtime: data.runtime, status: data.status, turnId: data.turnId }
+        const usage = item.type === 'status_change' && data.runtime === 'turn.completed'
+          ? codexTokenInfo({last_token_usage:data.usage})?.last_token_usage : undefined;
+        const payload = item.type === 'status_change' ? { runtime: data.runtime, status: data.status, turnId: data.turnId,
+          ...(usage && {usage}) }
           : item.type === 'plan_update' ? { items: data.items }
           : item.type === 'error' ? { message: data.message }
           : data;
@@ -548,19 +568,21 @@ export class TaskManager {
   }
   settleReleasedWatch(thread: string, id: string, status: Result['status'], replay = false) {
     const previous = this.watchTaskStatus(thread,id);
-    if (!previous || previous === status || (previous !== 'cancelled' && !(replay && ['completed','failed'].includes(previous)))) return;
+    if (!previous || (previous === status && !this.store.get(id).resultUnconfirmed) ||
+      (previous !== 'cancelled' && !(replay && ['completed','failed'].includes(previous)))) return;
     this.events.atomic(() => {
       const task = this.store.get(id);
-      this.orm.update(tasks).set({ status, completedAt: Date.now() }).where(eq(tasks.id, id)).run();
+      this.orm.update(tasks).set({ status, completedAt: Date.now(), errorMessage:null,
+        request:sql`json_remove(${tasks.request},'$.resultUnconfirmed')` }).where(eq(tasks.id, id)).run();
       const latest = this.orm.select({ id: tasks.id }).from(tasks).where(eq(tasks.sessionId, task.sessionId!))
         .orderBy(desc(sql`rowid`)).limit(1).get();
       if (latest?.id === id) this.orm.update(sessions).set({ updatedAt: Date.now(),
         status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'paused' }).where(eq(sessions.id, task.sessionId!)).run();
-      this.status(id);
+      notifyCommander(this.events, this.status(id));
       this.reportGoal();
     });
   }
-  finishExternal(id: string, input: ExternalFinish) {
+  finishExternal(id: string, input: ExternalFinish & { unconfirmed?: boolean }) {
     const result = this.events.atomic(() => {
       const task = this.externalTask(id);
       if (!['running', 'waiting'].includes(task.status)) return { finished: false, ignored: true };
@@ -570,7 +592,7 @@ export class TaskManager {
           type: 'message', payload: { text: input.summary.trim() },
         });
       }
-      this.finish(id, { status: input.status, message: input.message ?? undefined });
+      this.finish(id, { status: input.status, message: input.message ?? undefined, unconfirmed:input.unconfirmed });
       return { finished: true, ignored: false, task: this.store.get(id) };
     });
     if (result.finished) this.events.afterCommit(() => {
@@ -598,7 +620,7 @@ export class TaskManager {
     clearInterval(this.externalWatch);
     this.externalWatch = undefined;
     for (const id of this.ownedExternalTasks) {
-      this.finishExternal(id, { status: 'failed', message: '服务关闭，外部运行同步已断开' });
+      this.finishExternal(id, { status: 'failed', unconfirmed:true, message: '服务关闭，外部运行同步已断开' });
     }
     const ids = [...new Set([...this.checkouts.keys(), ...this.running.keys(), ...this.interrupts.keys()])];
     const results = await Promise.allSettled(ids.map(id => this.interrupt(id, '服务关闭')));

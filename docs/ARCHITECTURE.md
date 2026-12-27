@@ -285,7 +285,7 @@ interface AgentEvent {
 
 # 9. Commander MCP 工具接口
 
-Backend 为 Gemini 提供统一受控工具（所有写操作均经过后端权限与任务状态校验，Commander 不直接执行系统级命令）：
+Gemini 和 Codex 店长共用后端工具。后端检查权限与任务状态，店长不直接执行系统级命令。任务状态与回执在同一事务中写入，提交后才通知等待者和 WebSocket。详见[调度与用量](COORDINATION.md)。
 
 | 工具 | 作用 |
 | --- | --- |
@@ -293,6 +293,7 @@ Backend 为 Gemini 提供统一受控工具（所有写操作均经过后端权�
 | `get_agent_status` | 获取代理状态 |
 | `get_agent_events` | 获取活动记录 |
 | `get_agent_progress` | 获取进度摘要 |
+| `wait_for_tasks` | 一次等候同房间的一个或多个任务，返回简短结果 |
 | `dispatch_task` | 派发任务 |
 | `steer_agent` | 追加指令 |
 | `interrupt_agent` | 中断任务 |

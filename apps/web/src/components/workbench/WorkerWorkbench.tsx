@@ -8,9 +8,10 @@ import { isTerminalTask, useConnectionStore, useEntityStore, useEventStore } fro
 import { useUiStore, workerTabs as tabs } from '../../stores/ui';
 import { TaskActions } from '../TaskControls';
 import { Avatar, ModelLine } from '../Workbench';
-import { dateTime, taskStatus, timeFormat } from '../data';
+import { dateTime, taskLabel, timeFormat } from '../data';
 import { DiffPanel } from './DiffPanel';
 import { Timeline } from './Timeline';
+import { UsageDetails } from './UsageDetails';
 import { ToolsPanel } from './ToolsPanel';
 import { eventPayload, noEvents } from './events';
 
@@ -51,7 +52,7 @@ function SteerBar({ task, readOnly }: { task: Task; readOnly: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState('');
   const reason = readOnly ? '会话历史为只读。' : task.status !== 'running'
-    ? '任务' + taskStatus[task.status] + '，当前无法接收追加指令。' : !connected ? '连接本地服务后可发送追加指令。' : '';
+    ? '任务' + taskLabel(task) + '，当前无法接收追加指令。' : !connected ? '连接本地服务后可发送追加指令。' : '';
   const send = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (reason || busy || !instruction.trim()) return;
@@ -80,7 +81,7 @@ function RelatedTasks({ task }: { task: Task }) {
       <p className="session-id">会话编号 <code>{task.sessionId}</code></p>
       {request.error && <p className="request-error" role="alert">{request.error} <button className="action" onClick={request.reload}>重试读取</button></p>}
       {tasks.map((item) => <article key={item.id} className="entity-row">
-        <div><strong>{item.title}</strong><p>{dateTime.format(item.createdAt)} · {taskStatus[item.status]}</p></div>
+        <div><strong>{item.title}</strong><p>{dateTime.format(item.createdAt)} · {taskLabel(item)}</p></div>
         {item.id === task.id ? <span className="state">当前查看</span> : <button className="action"
           onClick={() => useUiStore.getState().selectTask(item.id, true)}>只读查看</button>}
       </article>)}
@@ -141,13 +142,16 @@ export function WorkerWorkbench({ taskId, readOnly }: { taskId: string; readOnly
     <header className="work-identity">
       {agent && <Avatar variant={agent.avatarVariant} />}
       <div className="identity-text"><h2>{agent?.name ?? task.title}</h2>
-        <p>{binding} <span className={'state ' + task.status}>{taskStatus[task.status]}</span></p></div>
+        <p>{binding} <span className={'state ' + task.status}>{taskLabel(task)}</span></p></div>
       <div className="identity-actions">
         {pending && !readOnly && <button className="action warning" onClick={() => useUiStore.getState().navigate('approvals')}>去审批</button>}
         {(!readOnly || task.externalSource) && <TaskActions task={task} />}
       </div>
     </header>
-    <div className="work-model"><ModelLine model={model ?? emptyModel} full observed={task.externalSource === 'codex-watch'} /></div>
+    <div className="work-model">
+      <ModelLine model={model ?? emptyModel} full observed={task.externalSource === 'codex-watch'} />
+      <UsageDetails key={taskId} scope="tasks" id={taskId} live={events} />
+    </div>
     <div className="task-context"><strong>{task.title}</strong>
       <small>会话编号 <code>{task.sessionId ?? '待分配'}</code></small><small>任务编号 <code>{task.id}</code></small>
     </div>

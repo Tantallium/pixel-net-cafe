@@ -187,6 +187,7 @@ export class RoomManager {
       return done;
     };
     const stopCommands = async () => {
+      tools.close();
       for (const controller of commands.keys()) controller.abort();
       await Promise.allSettled(commands.values());
     };
@@ -294,6 +295,9 @@ export class RoomManager {
       this.notify();
       return updated;
     } finally { this.closing.delete(id); }
+  }
+  cancelWaits() {
+    for (const scope of this.scopes.values()) scope.tools.close();
   }
   async close() {
     await Promise.all([...this.scopes.values()].map(async scope => { await scope.stopCommands(); await scope.manager.close(); }));

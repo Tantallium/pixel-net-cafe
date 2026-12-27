@@ -14,6 +14,7 @@ export class TurnEvents {
   private bufferedBytes = 0;
   private readonly buffer = Buffer.allocUnsafe(maxLineBytes);
   completed = false;
+  inputTokens?: number;
   failure: string | null = null;
   lastMessage = '';
   session: string | null = null;
@@ -60,7 +61,11 @@ export class TurnEvents {
         if (typeof model === 'string' || typeof effort === 'string') {
           ctx.verifiedModel(typeof model === 'string' ? model : null, typeof effort === 'string' ? effort : undefined, e);
         }
-        if (e.type === 'turn.completed') this.completed = true;
+        if (e.type === 'turn.completed') {
+          this.completed = true;
+          const count = e.usage?.input_tokens;
+          if (Number.isSafeInteger(count) && count >= 0) this.inputTokens = count;
+        }
         if (e.type.startsWith('turn.')) ctx.event('status_change', { runtime: e.type }, e);
         break;
       }

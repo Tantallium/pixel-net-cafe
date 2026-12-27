@@ -34,7 +34,7 @@ export function clearSavedWorkbench() {
 
 interface UiState {
   route: Route;
-  taskScope: 'all' | TaskStatus;
+  taskScope: 'all' | 'unconfirmed' | TaskStatus;
   selected: WorkTarget | null;
   selectedTaskId: string | null;
   readOnlyTask: boolean;

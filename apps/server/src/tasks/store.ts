@@ -4,8 +4,10 @@ import { required } from '../errors.js';
 import { workspace } from '../security/policy.js';
 
 const { request, goalId, ...columns } = getTableColumns(tasks);
-const taskFields = { ...columns, externalSource: sql<string | null>`json_extract(${request}, '$.externalSource')` };
-export type StoredDispatchOptions = DispatchOptions & { externalSource?: string; retryRootId?: string; logicalTaskId?: string };
+const taskFields = { ...columns, externalSource: sql<string | null>`json_extract(${request}, '$.externalSource')`,
+  resultUnconfirmed: sql`coalesce(json_extract(${request}, '$.resultUnconfirmed'),0)`.mapWith(value => value === 1 || undefined) };
+export type StoredDispatchOptions = DispatchOptions & { externalSource?: string; retryRootId?: string; logicalTaskId?: string;
+  dispatchKey?: string; dispatchFingerprint?: string };
 export const activeStatuses: Task['status'][] = ['queued', 'starting', 'running', 'waiting'];
 
 export class TaskStore {

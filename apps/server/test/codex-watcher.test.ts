@@ -55,6 +55,41 @@ function committedPersist(db: InstanceType<typeof SQLite>) {
 }
 const sub = (parent:string) => JSON.stringify({ subagent:{thread_spawn:{parent_thread_id:parent,depth:1}} });
 
+it('reports per-request usage once across watcher rescans and restarts without calling a model', async () => {
+  const f = fixture(), {db,row} = database(f);
+  const dbPath = join(f.home,'observations.db');
+  try {
+    row('root'); row('child',sub('root'));
+    f.add('root','event_msg',{type:'task_started',turn_id:'coordinator'});
+    f.add('child','event_msg',{type:'task_started',turn_id:'worker'});
+    const sample = (n:number) => ({type:'token_count',turn_id:'worker',info:{
+      last_token_usage:{input_tokens:100,cached_input_tokens:80,output_tokens:10,reasoning_output_tokens:4},
+      total_token_usage:{input_tokens:n*100,cached_input_tokens:n*80,output_tokens:n*10,reasoning_output_tokens:n*4},
+    },rate_limits:{unrelated:'excluded-account-info'}});
+    f.add('child','event_msg',sample(1));
+    f.add('child','event_msg',sample(1));
+    f.add('child','event_msg',{type:'token_count',info:null});
+    const s = await setup({config:f.config,dbPath});
+    await s.watcher.scan();
+    const room = s.rooms.findExternal('root')!;
+    const [task] = s.rooms.scope(room.id).store.list();
+    const url = '/tasks/'+task.id+'/usage?roomId='+room.id;
+    expect(await s.ok('GET',url)).toMatchObject({status:'partial',requests:1,inputTokens:100});
+    await s.close();
+    f.add('child','event_msg',sample(2));
+    f.add('child','event_msg',{type:'task_complete',turn_id:'worker'});
+    const next = await setup({config:f.config,dbPath});
+    await next.watcher.scan();
+    await next.watcher.scan();
+    expect(await next.ok('GET',url)).toEqual({status:'complete',requests:2,inputTokens:200,cachedInputTokens:160,
+      uncachedInputTokens:40,outputTokens:20,reasoningOutputTokens:8,cacheHitRate:0.8});
+    const history = next.rooms.scope(room.id).events.getEventsAfter(0);
+    expect(history.filter(e => (e.payload as any)?.role==='worker_result')).toHaveLength(1);
+    expect(JSON.stringify(history)).not.toMatch(/excluded-account-info|process.started/);
+    expect(next.runner.starts).toHaveLength(0);
+  } finally { db.close(); }
+});
+
 describe('subagent auto-room policy', () => {
   const cursorCount = (s: Awaited<ReturnType<typeof setup>>) =>
     s.rooms.db.sqlite.prepare('select count(*) from codex_watch_cursors').pluck().get();
@@ -1343,6 +1378,9 @@ it.each(['current','legacy ID','legacy no ID'])('settles the released worker in 
     try {
       expect((await s.watcher.scan()).trackedWorkers).toBe(0);
       expect(scope.store.get(first).status).toBe('cancelled');
+      expect(scope.store.get(first).resultUnconfirmed).toBe(true);
+      expect(await scope.tools.call('wait_for_tasks',{taskIds:[first]})).toMatchObject({results:[
+        {status:'unconfirmed',...(version==='current' && {turnId:'one'})}]});
       if (version !== 'current') {
         s.rooms.db.sqlite.exec("update codex_watch_cursors set metadata=json_remove(metadata,'$.staleReleased','$.position.blocks','$.position.signedEnd') where thread_id='child'");
         s.rooms.db.sqlite.exec("update tasks set request=json_remove(request,'$.watchTurnId','$.watchStartOffset')");
@@ -1352,6 +1390,8 @@ it.each(['current','legacy ID','legacy no ID'])('settles the released worker in 
       await s.watcher.scan();
     } finally { clock.mockRestore(); }
     expect(scope.store.list().map(t=>[t.id,t.status])).toEqual([[first,'completed']]);
+    expect(scope.store.get(first).resultUnconfirmed).toBeFalsy();
+    expect(await scope.tools.call('wait_for_tasks',{taskIds:[first]})).toMatchObject({results:[{status:'completed'}]});
     f.add('root','event_msg',{type:'turn_aborted',turn_id:'root-turn'});
     db.prepare("update threads set updated_at_ms=? where id='root'").run(Date.now());
     await s.watcher.scan();

@@ -57,9 +57,16 @@ export class EventEngine {
     } finally { this.broadcasting = nested; }
     return result;
   }
+  private scopedId(key:string) {
+    return this.room.id === DEFAULT_ROOM_ID ? key : this.room.id + ':' + key;
+  }
+  byKey(key:string) {
+    return this.db.orm.select({sequence:events.sequence,payload:events.payload}).from(events)
+      .where(and(eq(events.roomId,this.room.id),eq(events.id,this.scopedId(key)))).get();
+  }
   append(input: NewEvent): AgentEvent {
     return this.atomic(() => {
-      const id = input.id && this.room.id !== DEFAULT_ROOM_ID ? this.room.id + ':' + input.id : input.id ?? randomUUID();
+      const id = input.id ? this.scopedId(input.id) : randomUUID();
       if (input.id) {
         const existing = this.db.orm.select().from(events).where(eq(events.id, id)).get();
         if (existing) return existing;

@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { isCommanderGoalComplete, useEntityStore } from '../stores/domain';
 import { useUiStore } from '../stores/ui';
 import { Avatar, GoalProgress, ModelLine } from './Workbench';
-import { agentStatus, elapsed, summarize, taskStatus, useDetails } from './data';
+import { agentStatus, elapsed, summarize, taskLabel, useDetails } from './data';
 
 type Anchor = NonNullable<ReturnType<typeof useUiStore.getState>['hover']>;
 
@@ -76,7 +76,7 @@ function Card({ anchor, hold, visible }: { anchor: Anchor; hold: (v: boolean) =>
         <small>运行 {active} / 排队 {queued} / 待审批 {approvals}</small>
       </div> : <div className="hover-body">
         {report?.blockers[0] && <p className="blocker">阻塞 · {report.blockers[0]}</p>}
-        {task && <><b>{task.title}</b><small>{taskStatus[task.status]}{task.startedAt ? ' · ' + elapsed((task.completedAt ?? Date.now()) - task.startedAt) : ''}</small></>}
+        {task && <><b>{task.title}</b><small>{taskLabel(task)}{task.startedAt ? ' · ' + elapsed((task.completedAt ?? Date.now()) - task.startedAt) : ''}</small></>}
         {report && <><p><small>目标</small> {report.currentGoal}</p><p><small>进行中</small> {report.inProgress[0] ?? '待汇报'}</p></>}
         {latest && <p><small>最近动态</small> {summarize(latest)}</p>}
       </div>}

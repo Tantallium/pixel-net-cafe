@@ -54,6 +54,7 @@ export const TaskStatusSchema = z.enum([
 
 export const TaskSchema = z.object({
   roomId: z.string().optional(),
+  resultUnconfirmed: z.boolean().optional(),
   id: z.string(),
   externalSource: z.string().nullable().optional(),
   parentTaskId: z.string().nullable(),
@@ -329,6 +330,7 @@ export const UpdateRuntimeSettingsRequestSchema = z.object({
 
 // Task & Commander Action Requests
 export const CreateTaskRequestSchema = z.object({
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
   title: z.string().min(1).max(200),
   description: z.string().min(1).max(20000),
   parentTaskId: z.string().nullable().optional(),
@@ -458,11 +460,27 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('ping'), clientTime: z.number() }),
 ]);
 
+const observedCount = z.number().int().nonnegative().safe().nullable();
+export const UsageSummarySchema = z.object({
+  status:z.enum(['unknown','partial','complete']),
+  requests:observedCount, inputTokens:observedCount, cachedInputTokens:observedCount,
+  uncachedInputTokens:observedCount, outputTokens:observedCount, reasoningOutputTokens:observedCount,
+  cacheHitRate:z.number().min(0).max(1).nullable(),
+});
+
+export const WaitForTasksRequestSchema = z.object({
+  taskIds: z.array(z.string().trim().min(1).max(200)).min(1).max(32)
+    .refine(ids => new Set(ids).size === ids.length, '任务编号不能重复'),
+  mode: z.enum(['all','any']).default('all'),
+  timeoutMs: z.number().int().min(30_000).max(240_000).default(180_000),
+}).strict();
+
 export const COMMANDER_MCP_TOOLS = [
   'list_agents',
   'get_agent_status',
   'get_agent_events',
   'get_agent_progress',
+  'wait_for_tasks',
   'dispatch_task',
   'steer_agent',
   'interrupt_agent',

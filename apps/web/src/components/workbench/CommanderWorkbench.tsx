@@ -8,9 +8,10 @@ import { ApprovalCard } from '../ApprovalQueue';
 import { QuotaLowBanner } from '../QuotaStatus';
 import { TaskForm, TaskTree } from '../TaskControls';
 import { Avatar, GoalProgress, ModelLine } from '../Workbench';
-import { agentStatus, dateTime, taskStatus } from '../data';
+import { agentStatus, dateTime, taskLabel } from '../data';
 import { noEvents } from './events';
 import { Timeline } from './Timeline';
+import { UsageDetails } from './UsageDetails';
 
 export function CommanderWorkbench() {
   const commander = useEntityStore((s) => s.commander);
@@ -69,7 +70,10 @@ export function CommanderWorkbench() {
     <header className="work-identity"><Avatar variant={commander.agent.avatarVariant} />
       <div className="identity-text"><h2>{commander?.agent.name ?? '店长'}</h2><p>调度与总进度{commander && ' · ' + agentStatus[commander.agent.status]}</p></div>
     </header>
-    {commander && <div className="work-model"><ModelLine model={commander.agent.modelMetadata} full observed={commander.agent.provider === 'codex'} /></div>}
+    <div className="work-model">
+      <ModelLine model={commander.agent.modelMetadata} full observed={commander.agent.provider === 'codex'} />
+      {sessionId && <UsageDetails key={sessionId} scope="sessions" id={sessionId} live={live} />}
+    </div>
     <section className="work-card commander-goal">
       <div className="commander-goal-title"><Sparkles size={18} /><div><small>{complete ? '最近完成' : '当前目标'}</small><h3>{goal?.currentGoal || '待下达'}</h3></div></div>
       {goal && <GoalProgress current={goal.completedSubtasks} total={goal.totalSubtasks} complete={complete} />}
@@ -114,7 +118,7 @@ export function CommanderWorkbench() {
         <h3 className="section-label">任务层级</h3>
         <TaskTree tasks={commanderTasks} render={(task) => <button className="activity-row commander-task"
           onClick={() => useUiStore.getState().selectTask(task.id)}>
-          <strong>{task.title}</strong><span className={'state ' + task.status}>{taskStatus[task.status]}</span><ChevronRight size={15} />
+          <strong>{task.title}</strong><span className={'state ' + task.status}>{taskLabel(task)}</span><ChevronRight size={15} />
         </button>} />
         {!commanderTasks.length && <p className="empty">暂无调度任务。</p>}
       </div>}

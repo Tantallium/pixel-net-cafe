@@ -6,9 +6,17 @@ import { filePath, PolicyGuard, type Operation } from '../../security/policy.js'
 import type { WorkerContext } from './index.js';
 
 const filename = z.string().min(1);
+const offset = z.number().int().nonnegative().safe().default(0);
+const pageSize = 16_000;
+function page(text: string, start: number) {
+  let end = start + pageSize;
+  if (end >= text.length) return text.slice(start);
+  if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return text.slice(start,end) + '\n[内容未完，需要时用同一操作和 offset=' + end + ' 继续读取]';
+}
 const actionSchema = z.discriminatedUnion('op', [
-  z.object({ op: z.literal('list'), path: filename }),
-  z.object({ op: z.literal('read'), path: filename }),
+  z.object({ op: z.literal('list'), path: filename, offset }),
+  z.object({ op: z.literal('read'), path: filename, offset }),
   z.object({ op: z.literal('write'), path: filename, text: z.string() }),
   z.object({ op: z.literal('delete'), path: filename }),
   z.object({ op: z.literal('test') }),
@@ -73,6 +81,7 @@ export async function handleAction(message: string, ctx: WorkerContext, cwd: str
   }
   ctx.event('tool_end', a.op === 'read'
     ? { name: a.op, target, length: result.length, truncated: result.length > 0 }
-    : { name: a.op, target, result: result.slice(0,32000) });
-  return result;
+    : { name: a.op, target, ...(a.op === 'test' && {projectTest:'passed'}), result: result.slice(0,32000) });
+  if (a.op === 'read' || a.op === 'list') return page(result,a.offset);
+  return result.length <= pageSize ? result : '[仅返回末尾 ' + pageSize + ' 个字符]\n' + result.slice(-pageSize);
 }

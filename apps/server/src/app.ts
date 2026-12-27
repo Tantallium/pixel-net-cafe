@@ -55,6 +55,8 @@ export async function createServer(options: {
     await installSecurity(app, config);
     registerApi(app, rooms, quotas, watcher);
     rooms.onArchived = registerWebsocket(app, rooms, quotas);
+    // Cancel long HTTP waits before Fastify drains connections and runs onClose.
+    app.addHook('preClose', async () => rooms.cancelWaits());
     app.addHook('onClose', async () => {
       quotas.close();
       try { await watcher.stop(); } finally {

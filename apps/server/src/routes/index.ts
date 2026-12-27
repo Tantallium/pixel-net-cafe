@@ -15,6 +15,7 @@ import { definitions } from '../mcp/tools.js';
 import { DEFAULT_ROOM_ID } from '@pixel-net-cafe/shared';
 import type { RoomManager } from '../rooms/index.js';
 import type { CodexAutoWatcher } from '../watchers/codex.js';
+import { readUsage } from '../usage/read.js';
 
 const taskId = (r: FastifyRequest) => z.object({ taskId: TaskSchema.shape.id.min(1) }).parse(r.params).taskId;
 const sessionId = (r: FastifyRequest) => z.object({ sessionId: SessionSchema.shape.id.min(1) }).parse(r.params).sessionId;
@@ -68,7 +69,14 @@ export function registerApi(app: FastifyInstance, rooms: RoomManager, quotas: Qu
   app.patch('/api/codex-watcher/policy', async r =>
     watcher.setAutoRoomPolicy(UpdateCodexWatcherPolicyRequestSchema.parse(r.body).autoRoomPolicy));
   app.get('/api/mcp/tools', async () => ({ tools: definitions }));
-  app.post('/api/mcp/tools/:toolName', async r => scope(r).tools.call(z.object({ toolName: z.string() }).parse(r.params).toolName, r.body ?? {}));
+  app.post('/api/mcp/tools/:toolName', async (r, reply) => {
+    const { toolName } = z.object({ toolName: z.string() }).parse(r.params);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    reply.raw.once('close', abort);
+    try { return await scope(r).tools.call(toolName, r.body ?? {}, controller.signal); }
+    finally { reply.raw.off('close', abort); }
+  });
   app.get('/api/health', async () => ({ status: 'ok', serverVersion: rooms.scope().store.settings().serverVersion }));
   app.get('/api/snapshot', async r => scope(r).snapshot.read());
   app.get('/api/quotas', async () => quotas.read());
@@ -80,14 +88,25 @@ export function registerApi(app: FastifyInstance, rooms: RoomManager, quotas: Qu
   app.get('/api/agents/:agentId', async r => scope(r).agents.get(z.object({ agentId: AgentSchema.shape.id.min(1) }).parse(r.params).agentId));
   app.get('/api/sessions', async r => orm.select().from(sessions).where(eq(sessions.roomId, scope(r).store.roomId)).all());
   app.get('/api/sessions/:sessionId', async r => scope(r).store.session(sessionId(r)));
+  app.get('/api/sessions/:sessionId/usage', async r =>
+    readUsage(scope(r).store,'sessionId',sessionId(r)));
   app.get('/api/sessions/:sessionId/events', async r => {
     const { events, store } = scope(r);
     return events.getSessionEvents(store.session(sessionId(r)).id, page(r.query));
   });
   app.get('/api/tasks', async r => scope(r).store.list());
-  const dispatch = async (r: FastifyRequest) => scope(r).manager.create(CreateTaskRequestSchema.strict().parse(r.body));
+  const dispatch = async (r: FastifyRequest) => {
+    const input = CreateTaskRequestSchema.strict().parse(r.body);
+    const key = CreateTaskRequestSchema.shape.idempotencyKey.parse(r.headers['idempotency-key']);
+    if (key && input.idempotencyKey && key !== input.idempotencyKey)
+      throw new ApiError(400,'VALIDATION_ERROR','派单幂等键不一致');
+    if (key) input.idempotencyKey = key;
+    return scope(r).manager.create(input);
+  };
   app.post('/api/tasks', dispatch);
   app.get('/api/tasks/:taskId', async r => scope(r).store.get(taskId(r)));
+  app.get('/api/tasks/:taskId/usage', async r =>
+    readUsage(scope(r).store,'taskId',taskId(r)));
   app.post('/api/tasks/:taskId/steer', async r => scope(r).manager.steer(taskId(r), SteerTaskRequestSchema.strict().parse(r.body).instruction));
   app.post('/api/tasks/:taskId/interrupt', async r => scope(r).manager.interrupt(taskId(r), InterruptTaskRequestSchema.strict().parse(r.body ?? {}).reason));
   app.post('/api/tasks/:taskId/retry', async r => { empty.parse(r.body ?? {}); return scope(r).manager.retry(taskId(r)); });

@@ -11,7 +11,10 @@ const emit = data => process.stdout.write(JSON.stringify(data) + '\n');
 emit({ type: 'thread.started', thread_id: id });
 emit({ type: 'turn.started', requested_model: 'never-confirm-request' });
 function message(text) { emit({ type: 'item.completed', item: { type: 'agent_message', text } }); }
-if (resume) {
+const budget = input.startsWith('budget');
+if (budget || input.startsWith('repeat') || input.startsWith('后端执行结果\nrepeat-marker')) {
+  message(JSON.stringify({pncAction:{op:'read',path:budget?'change.txt':'repeat.txt'}}));
+} else if (resume) {
   message('resumed ' + input);
 } else if (input.startsWith('exit') || input.startsWith('incomplete')) {
   if (input.startsWith('exit')) {
@@ -41,4 +44,4 @@ if (resume) {
   message('hello');
   await new Promise(resolve => setTimeout(resolve, 200));
 }
-emit({ type: 'turn.completed' });
+emit({ type: 'turn.completed', ...(budget && {usage:{input_tokens:1024,cached_input_tokens:1000}}) });

@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Config } from '@pixel-net-cafe/config';
 import { DEFAULT_ROOM_ID, type AgentEvent, type CodexWatchAutoRoomPolicy, type CodexWatcherStatus, type Room, type Task } from '@pixel-net-cafe/shared';
 import type { RoomManager } from '../rooms/index.js';
+import { codexTokenInfo } from '../usage/index.js';
 import { redact, redactText } from '../security/redact.js';
 import { directoryKey, realpathWithin, within } from '../security/policy.js';
 import { beginRolloutScan, checkHandoffLine, commandReceipt, hasVerifiedHeader, HeaderPending, IndexCatalog, JsonlDiscovery, newCursor, openRollout, readLines, RolloutProof, sourceInfo, transition, type Cursor, type RecordLine, type ScanBudgets, type Thread } from './source.js';
@@ -241,7 +242,7 @@ export class CodexAutoWatcher {
     const tasks = this.db.prepare("select id,room_id from tasks where status in ('running','waiting') and json_extract(request,'$.externalSource')='codex-watch'")
       .all() as { id: string; room_id: string }[];
     for (const task of tasks) if (!valid.has(task.id) && this.managesWatchTask(task.id) && this.rooms.get(task.room_id).status === 'active') {
-      this.rooms.scope(task.room_id).manager.finishExternal(task.id, { status: 'failed', message: '监听游标已失联' });
+      this.rooms.scope(task.room_id).manager.finishExternal(task.id, { status: 'failed', unconfirmed:true, message: '监听游标已失联' });
     }
     // In-memory state must also follow a durable cursor deleted between scans.
     for (const [id, s] of this.followed) if (s.active && (s.taskId ? !valid.has(s.taskId) : !roots.has(id))) {
@@ -973,6 +974,15 @@ export class CodexAutoWatcher {
           continue;
         }
         if (record.type === 'event_msg') {
+          if (p.type === 'token_count') {
+            const info = codexTokenInfo(p.info);
+            if (info && !local && !stateOnly && (!p.turn_id || !state.turnId || p.turn_id === state.turnId)) {
+              this.emit(scope,state,end,record,{type:'status_change',payload:{
+                runtime:'token_count', info, turnId:state.turnId, requestId:clean(p.request_id,200) || undefined,
+              }});
+            }
+            continue;
+          }
           if (p.type === 'task_started') {
             if (child && end <= (cursor.legacyReplayEnd ?? -1)) {
               const ordered = historical[cursor.replayTaskIndex ?? 0];
@@ -1078,7 +1088,8 @@ export class CodexAutoWatcher {
   }
   private finish(scope: Scope, s: Follow, status: 'completed' | 'cancelled' | 'failed', stale = false) {
     if (s.taskId) {
-      if (s.active) scope.manager.finishExternal(s.taskId, { status });
+      if (s.active) scope.manager.finishExternal(s.taskId, { status,
+        ...(stale && { unconfirmed:true, message:'监听长时间没有更新，等待原线程回执' }) });
       else if (s.staleReleased && !stale) scope.manager.settleReleasedWatch(s.id, s.taskId, status);
     } else if (this.rooms.findOwnerRoomByCommanderThread(s.id)?.id === s.roomId) {
       if (s.active) scope.agents.releaseCommander('codex-watch');

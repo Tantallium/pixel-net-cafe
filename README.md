@@ -40,6 +40,14 @@
 - MCP stdio 启动时可传 `--room-id <房间ID>`，也可设置 `PIXEL_NET_CAFE_ROOM_ID`。启动参数优先。单次 `tools/call` 可在 `params.arguments.roomId` 指定其他房间。
 - run-codex 桥依次使用 `request.roomId`、`config.roomId`、`PIXEL_NET_CAFE_ROOM_ID` 中首个已设置的值。同一次运行的 start、events 和 finish 都发往该房间。两种入口均可省略房间号，继续使用默认大厅 `room-gemini`。
 
+## 工位结束后通知店长
+
+店长派单后可以结束本轮。网吧在任务结束或失联时将一条回执写入「店长工作台 → 对话与汇总」。点击「查看任务」可核对日志与用量。审批仍进入审批中心。进度、心跳和页面刷新都由本地服务处理，收到回执也不会单独启动模型。
+
+外部调度器可将同一房间的任务编号一次交给 `wait_for_tasks`，也可以直接等原启动器的 `worker.result`。请保存派单编号，超时后保留任务，避免循环查询进度和重复派单。自动监听只能观察其他客户端的会话，外部主代理需要采用该等待方式才能减少自身查询。
+
+详见[任务回执、用量和离线验收](docs/COORDINATION.md)与[接口说明](docs/EVENT_PROTOCOL.md#commander-mcp)。
+
 ## Codex 自动监听
 
 监听器从 `PIXEL_NET_CAFE_CODEX_HOME`、`CODEX_HOME` 或 `~/.codex` 读取本地线程索引与 rollout。顶层线程对应老板，派生线程进入同一房间。Worker 超出容量时仍可查看任务，空位出现后补座。索引缺失时通过会话目录发现线程。监听游标保存在网吧数据库中。
