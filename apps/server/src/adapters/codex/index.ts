@@ -1,7 +1,9 @@
 import type { Agent, AgentEvent, Approval, ProgressReport, Session, Task } from '@pixel-net-cafe/shared';
+import type { MeterSource } from '../../usage/cli.js';
 import type { DispatchOptions } from '@pixel-net-cafe/database';
 
 export interface WorkerContext {
+  meter?: MeterSource;
   task: Task;
   agent: Agent;
   session: Session;

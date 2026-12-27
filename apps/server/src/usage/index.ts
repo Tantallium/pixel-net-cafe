@@ -18,7 +18,7 @@ export interface UsageEvent {
 }
 
 const fields = ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const;
-type Counts = Partial<Record<typeof fields[number] | 'total_tokens', number>>;
+export type Counts = Partial<Record<typeof fields[number] | 'total_tokens', number>>;
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const valid = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
@@ -32,7 +32,7 @@ function pick<K extends string>(data: unknown, keys: readonly K[]) {
   return result;
 }
 
-function counts(data: unknown): Counts {
+export function counts(data: unknown): Counts {
   const row = pick(data, [...fields, 'total_tokens'] as const);
   if (valid(row.input_tokens) && valid(row.cached_input_tokens) && row.cached_input_tokens > row.input_tokens)
     delete row.cached_input_tokens;
@@ -123,7 +123,11 @@ export function summarizeUsage(events: Iterable<UsageEvent>, options: { incomple
     const record = raw.type === 'event_msg' ? object(raw.payload) : raw;
     const kind = payload.runtime ?? record.runtime ?? record.type ?? event.type;
     const status = object(payload.task).status ?? payload.status;
-    if (event.type === 'error' || (typeof kind === 'string' && ['turn.failed', 'turn_failed', 'task_failed', 'turn_aborted'].includes(kind))
+    // The CLI reports this startup notice as an error item before the turn even starts.
+    // Keep it in the timeline, but don't invalidate a reconciled usage record.
+    const notice = event.source === 'codex' && record.type === 'item.completed' && object(record.item).type === 'error'
+      && String(object(record.item).message).startsWith('Under-development features enabled: prefer_mxc. ');
+    if ((event.type === 'error' && !notice) || (typeof kind === 'string' && ['turn.failed', 'turn_failed', 'task_failed', 'turn_aborted'].includes(kind))
       || status === 'failed' || status === 'cancelled') partial = true;
     const gemini = kind === 'gemini.completed' || (event.source === 'gemini' && event.type === 'message')
       || (event.type === undefined && record.stats !== undefined);
@@ -178,7 +182,7 @@ export function summarizeUsage(events: Iterable<UsageEvent>, options: { incomple
       turn.open = false;
       stream.current = undefined;
       // A CLI turn may contain several requests. Its aggregate cannot supply a request count.
-      const receipt = counts(record.usage ?? payload.usage);
+      const receipt = counts(payload.usageScope === 'turn' ? payload.usage : record.usage ?? payload.usage);
       if (fields.some(k => receipt[k] !== undefined)) {
         const signature = JSON.stringify(receipt);
         if (!label && !active && stream.lastReceipt === signature) {

@@ -99,9 +99,12 @@ export function runSupervised(c: Config, cwd: string, exe: string, args: string[
       child.stdout!.setEncoding('utf8').on('data', data => { output = (output + data).slice(-32000); });
     }
     child.stdin!.on('error', err => { if ((err as NodeJS.ErrnoException).code !== 'EPIPE') failure ??= err; });
-    child.once('close', (code, signal) => {
+    child.once('close', async (code, signal) => {
       onChild(undefined);
-      status({ runtime: 'process.exited', pid, code, signal });
+      try {
+        await events?.finishReceipt();
+        status({ runtime: 'process.exited', pid, code, signal });
+      } catch (error) { failure ??= error as Error; }
       if (failure) reject(failure);
       else if (code !== 0 || events?.failure) reject(new Error(events?.failure ?? ('进程退出 ' + (code ?? signal) + ' ' + stderr)));
       else if (events && !events.completed) reject(new Error('Codex 缺少 turn.completed 回执'));

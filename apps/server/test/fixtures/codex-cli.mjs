@@ -12,7 +12,11 @@ emit({ type: 'thread.started', thread_id: id });
 emit({ type: 'turn.started', requested_model: 'never-confirm-request' });
 function message(text) { emit({ type: 'item.completed', item: { type: 'agent_message', text } }); }
 const budget = input.startsWith('budget');
-if (budget || input.startsWith('repeat') || input.startsWith('后端执行结果\nrepeat-marker')) {
+const cumulative = input.startsWith('budget cumulative') ? 1 : input.startsWith('后端执行结果\nmeter-second') ? 2 :
+  input.startsWith('后端执行结果\nmeter-final') ? 3 : 0;
+if (cumulative) {
+  message(cumulative === 3 ? 'done' : JSON.stringify({pncAction:{op:'read',path:cumulative === 1 ? 'second.txt' : 'final.txt'}}));
+} else if (budget || input.startsWith('repeat') || input.startsWith('后端执行结果\nrepeat-marker')) {
   message(JSON.stringify({pncAction:{op:'read',path:budget?'change.txt':'repeat.txt'}}));
 } else if (resume) {
   message('resumed ' + input);
@@ -44,4 +48,6 @@ if (budget || input.startsWith('repeat') || input.startsWith('后端执行结果
   message('hello');
   await new Promise(resolve => setTimeout(resolve, 200));
 }
-emit({ type: 'turn.completed', ...(budget && {usage:{input_tokens:1024,cached_input_tokens:1000}}) });
+emit({ type: 'turn.completed', ...(budget && {usage:{input_tokens:1024,cached_input_tokens:1000}}),
+  ...(cumulative && {usage:{input_tokens:1024*cumulative,cached_input_tokens:1000*cumulative,
+    output_tokens:20*cumulative,reasoning_output_tokens:0}}) });

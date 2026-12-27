@@ -68,12 +68,14 @@ export class CodexCliWorkerRunner implements WorkerRunner {
       run(js ? process.execPath : entry, js ? [entry, ...args] : args, input, events);
     const done = (async () => {
       const budget = new ContinuationBudget(c);
+      let previous: TurnEvents['snapshot'];
       let prompt: string | undefined = ctx.task.title + '\n' + ctx.task.description + '\n' + instructions;
       while (prompt !== undefined) {
-        const events = new TurnEvents(ctx);
+        const events = new TurnEvents(ctx,{meter:ctx.meter,resumed:external,previous});
         ctx.modelPending();
         const args = turnArgs(c, cwd, ctx.options.requestedModel, ctx.options.requestedReasoningEffort, external);
         await cli(args, prompt, events);
+        previous = events.snapshot;
         external = events.session ?? external;
         if (!external) throw new Error('Codex 缺少外部会话编号');
         await ctx.ready();

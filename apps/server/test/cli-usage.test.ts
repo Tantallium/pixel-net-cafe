@@ -1,0 +1,119 @@
+import { mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { expect, it } from 'vitest';
+import { TurnEvents } from '../src/adapters/codex/events.js';
+import { cliMeters, matchMeter, threadDelta } from '../src/usage/cli.js';
+import { setup } from './helpers.js';
+import { fixture } from './wave2-fixtures.js';
+
+const count = (input_tokens:number,cached_input_tokens:number,output_tokens:number) =>
+  ({input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens:0});
+const first = count(1200,1000,20), next = count(1400,1100,40), total = count(2600,2100,60);
+const expected = {status:'complete',requests:2,inputTokens:2600,cachedInputTokens:2100,
+  uncachedInputTokens:500,outputTokens:60,reasoningOutputTokens:0,cacheHitRate:2100/2600};
+const thread = 'meter-thread';
+function local() {
+  const root = resolve('test-results');
+  mkdirSync(root,{recursive:true});
+  const home = mkdtempSync(join(root,'meter-'));
+  mkdirSync(join(home,'sessions'));
+  const path = join(home,'sessions','rollout-meter.jsonl');
+  const lines = [{type:'session_meta',payload:{id:thread}} as unknown];
+  function add(turn_id:string,response_id:string,usage:unknown,turn_token_usage:unknown,thread_token_usage:unknown) {
+    lines.push({type:'token_usage_record',timestamp:new Date().toISOString(),payload:{
+      thread_id:thread,turn_id,response_id,usage,turn_token_usage,thread_token_usage,private:'never-export'}});
+    writeFileSync(path,lines.map(l=>JSON.stringify(l)).join('\n')+'\n');
+  }
+  const source = {home,boundary:()=>({path,offset:statSync(path).size})};
+  return {home,path,add,source};
+}
+
+it.each(['live','historical'])('reconciles %s Codex resume receipts without counting a startup notice or the previous turn twice',async mode=>{
+  const {source,add} = local();
+  const s = await setup();
+  let available = true;
+  s.rooms.meter = {home:source.home,boundary:()=>available ? source.boundary() : undefined};
+  const room = s.rooms.create({provider:'codex',name:'meter test'});
+  const scope = s.rooms.scope(room.id);
+  const job = await s.ok<{id:string}>('POST','/rooms/'+room.id+'/dispatch',{title:'meter test',description:'read',mode:'review'});
+  const ctx = s.runner.starts[0];
+  for (const [i,usage] of [first,next].entries()) {
+    const t = new TurnEvents(ctx,mode === 'live' ? {meter:ctx.meter,resumed:i ? thread : null} : undefined);
+    t.line(JSON.stringify({type:'thread.started',thread_id:thread}));
+    t.line(JSON.stringify({type:'item.completed',item:{type:'error',message:'Under-development features enabled: prefer_mxc. Under-development features are incomplete and may behave unpredictably.'}}));
+    t.line('{"type":"turn.started"}');
+    add('t'+i,'resp'+i,usage,usage,i ? total : first);
+    t.line(JSON.stringify({type:'turn.completed',usage:i ? total : first}));
+    await t.finishReceipt();
+    if (mode === 'live') expect(t.inputTokens).toBe(usage.input_tokens);
+  }
+  const waiting = scope.tools.call('wait_for_tasks',{taskIds:[job.id]});
+  s.runner.controls.get(job.id)!.complete();
+  await waiting;
+  const suffix = '/usage?roomId='+room.id;
+  const task = '/tasks/'+job.id+suffix, session = '/sessions/'+ctx.session.id+suffix;
+  if (mode === 'live') available = false; // Persisted measurements survive missing files.
+  const before = scope.events.latest();
+  expect(await s.ok('GET',task)).toEqual(expected);
+  expect(await s.ok('GET',session)).toEqual(expected);
+  expect(scope.events.latest()).toBe(before);
+  const receipts = scope.events.getTaskEvents(job.id).items.filter(e=>(e.payload as any).runtime==='turn.completed');
+  expect(receipts).toHaveLength(2);
+  expect(receipts[0].rawPayload).toMatchObject({usage:total});
+  expect(JSON.stringify(receipts)).not.toContain('never-export');
+  if (mode === 'historical') {
+    available = false;
+    expect(await s.ok('GET',task)).toEqual({...expected,status:'partial',requests:null});
+  }
+});
+
+it('counts verified distinct responses within one turn and rejects partial, ambiguous or mismatched evidence',async()=>{
+  const {source,add} = local();
+  add('A','1',first,first,first);
+  add('A','2',next,total,total);
+  add('A','2',next,total,total);
+  const rows = await cliMeters(source,thread);
+  expect(matchMeter(rows,total,0,Date.now())).toMatchObject({turnId:'A',usage:{...total,requests:2}});
+  expect(matchMeter(rows,total,0,1)).toBeUndefined();
+  expect(matchMeter(rows,total,0,Date.now(),'B')).toBeUndefined();
+  expect(matchMeter(rows,next,0,Date.now())).toBeUndefined();
+  expect(await cliMeters(source,'another-thread')).toEqual([]);
+  expect(await cliMeters(source,thread,{...source.boundary(),fileKey:'changed'})).toEqual([]);
+  const beforeB = source.boundary();
+  add('B','3',next,total,total);
+  expect(await cliMeters(source,thread,beforeB)).toHaveLength(1);
+  const ambiguous = await cliMeters(source,thread);
+  expect(matchMeter(ambiguous,total,0,Date.now())).toBeUndefined();
+  expect(matchMeter(ambiguous,total,0,Date.now(),'B')?.usage.requests).toBeUndefined();
+  add('C','4',next,next,count(4000,3200,100));
+  const perTurn = await cliMeters(source,thread);
+  expect(matchMeter(perTurn,next,0,Date.now(),'C')?.usage).toEqual({...next,requests:1});
+  expect(matchMeter(perTurn,count(4000,3200,100),0,Date.now(),'C')?.usage).toEqual({...next,requests:1});
+  expect(threadDelta(total,first)).toEqual(next);
+  for (const snapshot of [undefined,total,count(30000,26000,100)]) expect(threadDelta(total,snapshot)).toEqual({});
+});
+
+it.each([2000,2500])('applies a %i input budget to measured increments in the supervised worker', async workerInputTokenBudget=>{
+  const {home} = local();
+  writeFileSync(join(home,'second.txt'),'meter-second');
+  writeFileSync(join(home,'final.txt'),'meter-final');
+  const s = await setup({production:true,config:{defaultWorkspace:home,codexHome:home,codexEntry:fixture,
+    windowsDesktop:null,workerInputTokenBudget}});
+  const job = await s.create('budget cumulative',{mode:'review'});
+  const outcome = await new Promise<string>(resolve=>{
+    s.events.listeners.add(e=>{
+      const status = (e.payload as any)?.task?.status;
+      if (e.taskId===job.id && ['waiting','completed','failed'].includes(status)) resolve(status);
+    });
+  });
+  if (workerInputTokenBudget === 2000) {
+    expect(outcome).toBe('waiting');
+    const [approval] = (await s.snapshot()).pendingApprovals;
+    expect(approval.summary).toContain('2048');
+    const waiting = s.rooms.scope().tools.call('wait_for_tasks',{taskIds:[job.id]});
+    await s.ok('POST','/approvals/'+approval.id+'/decision',{decision:'approved',idempotencyKey:'resume'});
+    await waiting;
+  } else expect(outcome).toBe('completed');
+  expect(await s.ok('GET','/tasks/'+job.id+'/usage')).toMatchObject({status:'partial',requests:null,
+    inputTokens:3072,cachedInputTokens:3000,uncachedInputTokens:72,outputTokens:60});
+},20000);

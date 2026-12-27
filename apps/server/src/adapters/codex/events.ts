@@ -1,6 +1,8 @@
 import { ProgressReportSchema } from '@pixel-net-cafe/protocol';
 import type { WorkerContext } from './index.js';
 import { redact, redactText } from '../../security/redact.js';
+import { cliMeters, matchMeter, threadDelta, type MeterSource } from '../../usage/cli.js';
+import { counts, type Counts } from '../../usage/index.js';
 
 const progress = ProgressReportSchema.omit({ taskId: true, agentId: true, updatedAt: true });
 const maxLineBytes = 512 * 1024;
@@ -18,7 +20,25 @@ export class TurnEvents {
   failure: string | null = null;
   lastMessage = '';
   session: string | null = null;
-  constructor(private ctx: Pick<WorkerContext, 'event' | 'externalSession' | 'verifiedModel' | 'progress'>) {}
+  private readonly started = Date.now();
+  private receipt?: { usage: unknown; turn_id?: string; at: number; raw: unknown };
+  snapshot?: Counts;
+  constructor(private ctx: Pick<WorkerContext, 'event' | 'externalSession' | 'verifiedModel' | 'progress'>,
+    private cli?: { meter?: MeterSource; resumed: string | null; previous?: Counts }) {}
+  async finishReceipt() {
+    const data = this.receipt;
+    if (!data || !this.cli || !this.session) return;
+    this.receipt = undefined;
+    const {meter,resumed,previous} = this.cli;
+    const rows = meter ? await cliMeters(meter,this.session) : [];
+    const match = matchMeter(rows,data.usage,this.started,data.at,data.turn_id);
+    this.snapshot = counts(data.usage);
+    const usage = match?.usage ?? (resumed === this.session ? threadDelta(data.usage,previous) : this.snapshot);
+    this.inputTokens = usage.input_tokens;
+    this.ctx.event('status_change',{runtime:'turn.completed', ...(match ?? {
+      usageScope:'thread', resumed:resumed === this.session,
+    })},data.raw);
+  }
   write(chunk: Buffer) {
     this.stdoutBytes += chunk.length;
     if (this.stdoutBytes > maxStdoutBytes) throw new CodexOutputLimitError('Codex stdout 超过 4 MiB');
@@ -63,6 +83,10 @@ export class TurnEvents {
         }
         if (e.type === 'turn.completed') {
           this.completed = true;
+          if (this.cli && this.session && e.usage) {
+            this.receipt = { usage:e.usage, turn_id:e.turn_id ?? e.turn?.id, at:Date.now(), raw:e };
+            break;
+          }
           const count = e.usage?.input_tokens;
           if (Number.isSafeInteger(count) && count >= 0) this.inputTokens = count;
         }

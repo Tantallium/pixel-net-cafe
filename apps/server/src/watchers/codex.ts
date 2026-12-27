@@ -94,6 +94,7 @@ export class CodexAutoWatcher {
     this.autoRoomPolicy = config.codexWatchAutoRoomPolicy;
     this.home = resolve(config.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'));
     this.sourceKey = directoryKey(this.home);
+    if (config.codexWatchMode === 'auto') rooms.meter = {home:this.home,boundary:id => rooms.watchBoundary?.(id)};
     rooms.onWatcherReplay = () => { if (this.running) void this.queueScan('replay'); };
     rooms.watchBoundary = id => {
       const candidate = this.paths.get(id);

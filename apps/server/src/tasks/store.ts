@@ -2,6 +2,7 @@ import { and, asc, desc, eq, events, getTableColumns, gt, inArray, or, rooms, ru
 import { DEFAULT_ROOM_ID, type RuntimeSettings, type Task } from '@pixel-net-cafe/shared';
 import { required } from '../errors.js';
 import { workspace } from '../security/policy.js';
+import type { MeterSource } from '../usage/cli.js';
 
 const { request, goalId, ...columns } = getTableColumns(tasks);
 const taskFields = { ...columns, externalSource: sql<string | null>`json_extract(${request}, '$.externalSource')`,
@@ -11,7 +12,7 @@ export type StoredDispatchOptions = DispatchOptions & { externalSource?: string;
 export const activeStatuses: Task['status'][] = ['queued', 'starting', 'running', 'waiting'];
 
 export class TaskStore {
-  constructor(readonly db: CafeDatabase, readonly roomId: string = DEFAULT_ROOM_ID) {}
+  constructor(readonly db: CafeDatabase, readonly roomId: string = DEFAULT_ROOM_ID, readonly meter?: MeterSource) {}
   get(id: string): Task {
     return required(this.db.orm.select(taskFields).from(tasks).where(and(eq(tasks.roomId, this.roomId), eq(tasks.id, id))).get(), '任务');
   }

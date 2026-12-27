@@ -22,9 +22,11 @@ import { SeatManager } from '../seats/index.js';
 import { TaskManager } from '../tasks/index.js';
 import { TaskStore } from '../tasks/store.js';
 import { WorktreeManager } from '../worktree/index.js';
+import type { MeterSource } from '../usage/cli.js';
 
 export class RoomManager {
   readonly pendingCommands = new Map<string, PendingFirstCommand>();
+  meter?: MeterSource;
   readonly listeners = new Set<() => void>();
   watchBoundary?: (threadId: string) => { path: string; fileKey: string; offset: number } | undefined;
   onWatcherReplay?: () => void;
@@ -161,7 +163,7 @@ export class RoomManager {
     const events = new EventEngine(this.db, room);
     const agents = new AgentManager(this.db, events);
     const seats = new SeatManager(this.db, events);
-    const store = new TaskStore(this.db, room.id);
+    const store = new TaskStore(this.db, room.id, this.meter);
     const approvals = new ApprovalService(this.db, events, store);
     const snapshot = new SnapshotService(this.db, events, agents, store, seats, approvals, this.quotas,
       () => ({ rooms: this.list(), codexWatcher: this.watcherStatus?.() }));

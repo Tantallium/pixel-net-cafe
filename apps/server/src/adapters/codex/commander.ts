@@ -58,7 +58,7 @@ export class CodexCliCommander implements CommanderAdapter {
         },
         verifiedModel: (model, effort) => this.agents.setCommanderModel(model?.trim() || this.agents.get(commanderId).modelMetadata.actualModel, effort?.trim() || null),
         progress: report => this.events.append({ source: 'codex', type: 'progress', payload: report }),
-      });
+      }, {meter:this.store.meter, resumed:external});
       const { prompt, acknowledge } = commanderPrompt(this.events, this.store, this.snapshot, input.instruction, instruction.id);
       await runSupervised(this.config, cwd, js ? process.execPath : entry, js ? [entry, ...args] : args,
         prompt, true, proc => { child = proc; }, payload => this.events.append({ source: 'codex', type: 'status_change', payload }), turn);

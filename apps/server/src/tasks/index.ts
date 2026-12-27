@@ -240,6 +240,7 @@ export class TaskManager {
     const scope = { taskId: id, sessionId, agentId };
     const live = () => !this.closing && this.agents.get(agentId).currentTaskId === id;
     const context: WorkerContext = {
+      meter: this.store.meter,
       task: this.store.get(id), agent: this.agents.get(agentId), session: this.store.session(sessionId), options,
       event: (type, payload, rawPayload, eventId) => {
         if (live()) this.events.append({ ...scope, source: 'codex', type, payload, rawPayload, id: eventId });
