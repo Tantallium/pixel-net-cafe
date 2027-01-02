@@ -75,8 +75,58 @@ it.each(['live','historical'])('reconciles %s Codex resume receipts without coun
   expect(JSON.stringify(receipts)).not.toContain('never-export');
   if (mode === 'historical') {
     available = false;
+    expect(await s.ok('GET',task)).toEqual(expected); // A complete result survives loss of the rollout.
+    scope.events.append({type:'status_change',taskId:job.id,sessionId:ctx.session.id,agentId:ctx.agent.id,payload:{runtime:'late'}});
     expect(await s.ok('GET',task)).toEqual({...expected,status:'partial',requests:null});
   }
+});
+
+it('uses sequence to detect a resumed thread when both starts share a timestamp',async()=>{
+  const s = await setup();
+  const task = await s.create('resume');
+  const ctx = s.runner.starts[0];
+  const start = {type:'thread.started',thread_id:thread};
+  ctx.event('status_change',{runtime:start.type,externalSessionId:thread},start);
+  ctx.event('status_change',{runtime:start.type,externalSessionId:thread},start);
+  ctx.event('status_change',{runtime:'turn.completed'},{type:'turn.completed',usage:total});
+  s.rooms.db.sqlite.prepare('update events set timestamp=1 where task_id=?').run(task.id);
+  expect(await s.ok('GET','/tasks/'+task.id+'/usage')).toMatchObject({status:'unknown',inputTokens:null});
+});
+
+it.each(['behind','undiscovered'])('meters the first resumed turn while the watcher is %s',async mode=>{
+  const {home,source,add,path} = local();
+  add('old','1',first,first,first);
+  const boundary = source.boundary();
+  const s = await setup();
+  await s.create('resume');
+  const event = new TurnEvents(s.runner.starts[0],{resumed:thread,meter:{home,boundary:()=>mode==='behind'?boundary:undefined}});
+  event.line(JSON.stringify({type:'thread.started',thread_id:thread}));
+  event.line(JSON.stringify({type:'turn.started',turn_id:'current'}));
+  add('current','2',next,next,total);
+  if (mode==='undiscovered') writeFileSync(join(home,'sessions','rollout-'+thread+'.jsonl'),readFileSync(path));
+  event.line(JSON.stringify({type:'turn.completed',usage:total}));
+  await event.finishReceipt();
+  expect(event.inputTokens).toBe(next.input_tokens);
+});
+
+it('rejects prior tasks and competing totals while allowing clock skew and delayed bridge delivery',async()=>{
+  const {source,add} = local();
+  add('a','r1',first,first,first);
+  add('a','r2',next,total,total);
+  const rows = await cliMeters(source,thread);
+  const at = rows[0].at;
+  expect(matchMeter(rows,total,at+1000,at+2000)?.usage.requests).toBe(2);
+  expect(matchMeter(rows,total,at-3000,at-1000)?.usage.requests).toBe(2);
+  expect(matchMeter(rows,total,at+600000,at+600001,undefined,{after:0})).toBeUndefined();
+  const late = at+120000;
+  for (const id of ['a',undefined]) {
+    expect(matchMeter(rows,total,late,late+1,id,{after:0})?.usage.requests).toBe(2);
+    expect(matchMeter(rows,total,late,late+1,id,{after:at})).toBeUndefined();
+  }
+  add('b','r3',next,next,count(4000,3200,100));
+  const more = await cliMeters(source,thread);
+  expect(matchMeter(more,total,late,late+1,undefined,{after:0})).toBeUndefined();
+  expect(matchMeter(more,total,late,late+1,'a',{after:0})?.turnId).toBe('a');
 });
 
 it('counts verified distinct responses within one turn and rejects partial, ambiguous or mismatched evidence',async()=>{
@@ -107,6 +157,8 @@ it('counts verified distinct responses within one turn and rejects partial, ambi
 
 it.each([
   ['full evidence',2,2],
+  ['reconnected with turn ID',2,2],
+  ['reconnected without turn ID',2,2],
   ['missing prefix beyond replay budget',9,null],
   ['different turn',2,null],
 ] as const)('reconciles run-codex with %s using its persisted task boundary',async (mode,size,requests)=>{
@@ -124,11 +176,14 @@ it.each([
   add('a','resp1',first,first,first);
   add('a','resp2',next,total,total);
   const lines = readFileSync(path,'utf8').trimEnd().split('\n');
+  if (mode.startsWith('reconnected')) {
+    for (const i of [1,2]) lines[i] = JSON.stringify({...JSON.parse(lines[i]),timestamp:new Date(Date.now()-120000).toISOString()});
+  }
   lines.splice(2,0,JSON.stringify({type:'response_item',payload:{text:'x'.repeat(size*1024*1024)}}));
   writeFileSync(path,lines.join('\n')+'\n');
   const run = '/external-runs/'+job.taskId;
   await s.ok('POST',run+'/events'+suffix,{events:[
-    {type:'status_change',payload:{runtime:'turn.started'}},
+    {type:'status_change',payload:{runtime:'turn.started',...(mode==='reconnected with turn ID' && {turnId:'a'})}},
     {type:'status_change',payload:{runtime:'turn.completed',usage:total,
       ...(mode==='different turn' && {turnId:'b'})}},
   ]});

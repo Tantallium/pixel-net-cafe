@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
-  CreateRoomRequestSchema, RoomIdSchema, updateRoomRequestSchemaFor, AgentEventTypeSchema, AgentSchema, ApprovalDecisionRequestSchema, ApprovalSchema, CommanderCommandRequestSchema,
+  ArchiveSearchSchema, CreateRoomRequestSchema, RoomIdSchema, updateRoomRequestSchemaFor, AgentEventTypeSchema, AgentSchema, ApprovalDecisionRequestSchema, ApprovalSchema, CommanderCommandRequestSchema,
   CreateApprovalRequestSchema, CreateTaskRequestSchema, ExternalRunEventsRequestSchema, ExternalRunFinishRequestSchema,
   ExternalRunStartRequestSchema, InterruptTaskRequestSchema, SessionSchema, SteerTaskRequestSchema,
   TaskEventsQuerySchema, TaskFileDiffSchema, TaskSchema, UpdateCodexWatcherPolicyRequestSchema, UpdateCommanderGoalRequestSchema, UpdateRuntimeSettingsRequestSchema,
@@ -30,10 +30,15 @@ export function registerApi(app: FastifyInstance, rooms: RoomManager, quotas: Qu
   const { orm } = rooms.db;
   const roomIds = new WeakMap<FastifyRequest, string>();
   const scope = (r: FastifyRequest) => rooms.scope(roomIds.get(r));
+  const workScope = (r: FastifyRequest) => {
+    const id = roomIds.get(r) ?? DEFAULT_ROOM_ID;
+    rooms.resume(id, true);
+    return rooms.scope(id);
+  };
   const pathRoom = (r: FastifyRequest) => z.object({ roomId: RoomIdSchema }).strict().parse(r.params).roomId;
   app.addHook('preValidation', async req => {
     const path = req.routeOptions.url ?? '';
-    if (path === '/ws') return;
+    if (path === '/ws' || path === '/api/rooms/archived') return;
     const roomScoped = /^\/api\/(?:rooms\/:roomId|snapshot|agents|sessions|tasks|approvals|settings\/runtime|commander|external-runs|mcp\/tools\/:toolName)(?:\/|$)/.test(path);
     if (!roomScoped) {
       empty.parse(req.query);
@@ -52,11 +57,21 @@ export function registerApi(app: FastifyInstance, rooms: RoomManager, quotas: Qu
     if (new Set(ids).size > 1) throw new ApiError(400, 'VALIDATION_ERROR', '房间编号不一致');
     roomIds.set(req, ids[0] ?? DEFAULT_ROOM_ID);
     req.query = query;
+    if (path === '/api/rooms/:roomId/archive') return;
     if (!path.endsWith('/events') || req.method !== 'GET') {
       if (!path.endsWith('/diff/file')) empty.parse(query);
     }
   });
   app.get('/api/rooms', async () => rooms.list());
+  app.get('/api/rooms/archived', async r => rooms.archived(ArchiveSearchSchema.parse(r.query)));
+  app.get('/api/rooms/:roomId/archive', async r => {
+    const { goalId } = z.object({ goalId: RoomIdSchema.optional() }).strict().parse(r.query);
+    return rooms.archiveDetail(pathRoom(r), goalId);
+  });
+  app.post('/api/rooms/:roomId/resume', async r => {
+    empty.parse(r.body ?? {});
+    return redact(rooms.resume(pathRoom(r)));
+  });
   app.post('/api/rooms', async r => redact(rooms.create(CreateRoomRequestSchema.parse(r.body))));
   app.get('/api/rooms/:roomId', async r => redact(rooms.get(pathRoom(r))));
   app.patch('/api/rooms/:roomId', async r => {
@@ -89,29 +104,34 @@ export function registerApi(app: FastifyInstance, rooms: RoomManager, quotas: Qu
   app.get('/api/sessions', async r => orm.select().from(sessions).where(eq(sessions.roomId, scope(r).store.roomId)).all());
   app.get('/api/sessions/:sessionId', async r => scope(r).store.session(sessionId(r)));
   app.get('/api/sessions/:sessionId/usage', async r =>
-    readUsage(scope(r).store,'sessionId',sessionId(r)));
+    readUsage(rooms.history(roomIds.get(r) ?? DEFAULT_ROOM_ID).store,'sessionId',sessionId(r)));
   app.get('/api/sessions/:sessionId/events', async r => {
-    const { events, store } = scope(r);
+    const { events, store } = rooms.history(roomIds.get(r) ?? DEFAULT_ROOM_ID);
     return events.getSessionEvents(store.session(sessionId(r)).id, page(r.query));
   });
   app.get('/api/tasks', async r => scope(r).store.list());
   const dispatch = async (r: FastifyRequest) => {
     const input = CreateTaskRequestSchema.strict().parse(r.body);
-    const key = CreateTaskRequestSchema.shape.idempotencyKey.parse(r.headers['idempotency-key']);
+    // Node joins duplicate custom fields with commas. Reject both representations.
+    const header = r.headers['idempotency-key'];
+    const parsed = CreateTaskRequestSchema.shape.idempotencyKey.safeParse(header);
+    if (!parsed.success || parsed.data?.includes(','))
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Idempotency-Key 必须是单个非空值，最长 128 字符且不含逗号');
+    const key = parsed.data;
     if (key && input.idempotencyKey && key !== input.idempotencyKey)
       throw new ApiError(400,'VALIDATION_ERROR','派单幂等键不一致');
     if (key) input.idempotencyKey = key;
-    return scope(r).manager.create(input);
+    return workScope(r).manager.create(input);
   };
   app.post('/api/tasks', dispatch);
   app.get('/api/tasks/:taskId', async r => scope(r).store.get(taskId(r)));
   app.get('/api/tasks/:taskId/usage', async r =>
-    readUsage(scope(r).store,'taskId',taskId(r)));
+    readUsage(rooms.history(roomIds.get(r) ?? DEFAULT_ROOM_ID).store,'taskId',taskId(r)));
   app.post('/api/tasks/:taskId/steer', async r => scope(r).manager.steer(taskId(r), SteerTaskRequestSchema.strict().parse(r.body).instruction));
   app.post('/api/tasks/:taskId/interrupt', async r => scope(r).manager.interrupt(taskId(r), InterruptTaskRequestSchema.strict().parse(r.body ?? {}).reason));
   app.post('/api/tasks/:taskId/retry', async r => { empty.parse(r.body ?? {}); return scope(r).manager.retry(taskId(r)); });
   app.get('/api/tasks/:taskId/events', async r => {
-    const { events, store } = scope(r);
+    const { events, store } = rooms.history(roomIds.get(r) ?? DEFAULT_ROOM_ID);
     return events.getTaskEvents(store.get(taskId(r)).id, page(r.query));
   });
   app.get('/api/tasks/:taskId/diff/summary', async r => scope(r).diff.summary(taskId(r)));
@@ -132,11 +152,20 @@ export function registerApi(app: FastifyInstance, rooms: RoomManager, quotas: Qu
       const controller = new AbortController();
       const abort = () => controller.abort();
       reply.raw.once('close', abort);
-      try { return await scope(r).command(input, controller.signal); }
+      try { return await workScope(r).command(input, controller.signal); }
       finally { reply.raw.off('close', abort); }
     });
   }
-  app.post('/api/external-runs/start', async r => scope(r).manager.startExternal(ExternalRunStartRequestSchema.strict().parse(r.body)));
+  app.post('/api/external-runs/start', async r => {
+    const input = ExternalRunStartRequestSchema.strict().parse(r.body);
+    const id = roomIds.get(r) ?? DEFAULT_ROOM_ID;
+    const room = rooms.get(id);
+    if (room.status === 'archived' && room.archiveReason === 'completed' && input.runKey) {
+      const receipt = rooms.history(id).store.externalReceipt(input.runKey);
+      if (receipt) return receipt;
+    }
+    return workScope(r).manager.startExternal(input);
+  });
   app.post('/api/external-runs/:taskId/events', async r =>
     scope(r).manager.recordExternalEvents(taskId(r), ExternalRunEventsRequestSchema.strict().parse(r.body ?? {})));
   app.post('/api/external-runs/:taskId/finish', async r =>

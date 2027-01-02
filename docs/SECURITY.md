@@ -1,6 +1,6 @@
 # 本地服务与 Worker 权限
 
-生产入口固定绑定 IPv4 回环。Host 匹配本地服务地址或配置中许可的 localhost / 127.0.0.1 代理地址。带 Origin 的请求必须命中精确来源白名单，包括 WebSocket 握手。原生本地客户端可以省略 Origin。跨来源请求返回 403。
+生产入口固定绑定 IPv4 回环。Host 匹配本地服务地址或配置中许可的 localhost / 127.0.0.1 代理地址。带 Origin 的请求必须命中精确来源白名单，包括 WebSocket 握手。原生本地客户端可以省略 Origin。未授权的跨来源请求返回 403。获准来源的预检支持 `Idempotency-Key`。
 
 设置 `PIXEL_NET_CAFE_TOKEN` 后，管理写接口使用 `Authorization: Bearer <token>`。WebSocket 握手接受相同请求头；浏览器也可使用 `/ws?token=<URL编码值>`。服务默认关闭请求日志。接入带访问日志的反向代理时需隐藏查询串。凭据不进入 SQLite、快照或事件。HTTP 状态读取保持本地可读。
 
@@ -11,6 +11,7 @@
 | 环境变量 | 默认值或含义 |
 | --- | --- |
 | PIXEL_NET_CAFE_HOST、PIXEL_NET_CAFE_PORT | 127.0.0.1，4320。其他绑定主机被配置校验拒绝 |
+| PIXEL_NET_CAFE_URL | MCP stdio 与桥接的服务地址，显式 PORT 优先。stdio 仅允许 HTTP(S) 的 localhost、127.0.0.1、[::1]，禁止 URL 凭据和重定向。桥接仍优先使用请求或安装配置中的 netCafeUrl，仅向受信来源发送凭据 |
 | PIXEL_NET_CAFE_DATA_DIR | 仓库根下 data/ |
 | PIXEL_NET_CAFE_DB_PATH | 相对 dataDir 的 pixel-net-cafe.db，或指定绝对路径 |
 | PIXEL_NET_CAFE_DEFAULT_WORKSPACE | 仓库根目录 |
@@ -24,10 +25,11 @@
 
 | 环境变量 | 行为 |
 | --- | --- |
+| PIXEL_NET_CAFE_WORKER_TURN_BUDGET、PIXEL_NET_CAFE_WORKER_INPUT_TOKEN_BUDGET、PIXEL_NET_CAFE_WORKER_REPEAT_LIMIT | 初始值为 0、0、3。旧库首次补列读取环境配置，以后在系统设置中按房间调整，详见[托管工作代理预算](COORDINATION.md#托管工作代理预算) |
 | PIXEL_NET_CAFE_WORKER_MODE | 默认 cli；disabled 停用生产 Runner。测试可注入 WorkerRunner |
 | PIXEL_NET_CAFE_CODEX_ENTRY | Codex 原生程序或 JS 入口；Windows 默认当前用户 npm 的 @openai/codex/bin/codex.js |
 | PIXEL_NET_CAFE_CODEX_HOME | 缺省沿用 CODEX_HOME 或 CLI 当前用户默认目录，使用已有 ChatGPT 登录 |
-| PIXEL_NET_CAFE_PREFER_MXC | true 或 false，默认 true |
+| PIXEL_NET_CAFE_PREFER_MXC | 默认 true。Windows 设为 false 时，新会话和续跑显式指定 windows.sandbox="elevated"，沿用 pnc 只读规则及后端操作审批。 |
 | PIXEL_NET_CAFE_WINDOWS_DESKTOP | 默认沿用当前进程桌面；Windows 配置启动器后默认使用 WinSta0\Default，inherit 仍使用当前进程桌面 |
 | PIXEL_NET_CAFE_DESKTOP_LAUNCHER | 可选，指定桌面时使用的本机 PowerShell 启动器脚本路径 |
 | PIXEL_NET_CAFE_GEMINI_ENTRY | Gemini 原生程序或 JS 入口；Windows 默认当前用户 npm 安装位置 |
@@ -36,7 +38,7 @@ Worker 清除 API Key、管理令牌与桌面专属冲突变量。Codex 原生�
 
 | 操作 | 后端处理 |
 | --- | --- |
-| 状态、项目文件读取、项目内测试 | 允许；读取和测试限定任务目录 |
+| 状态、项目文件读取、项目内测试 | 允许；读取和测试限定任务目录。read 只读不超过 2 MiB 的普通文件，结束事件仅记录目标、长度和是否还有下一页 |
 | 修改独立 Worktree 当前任务分支 | change 任务允许；review 任务拒绝写入 |
 | delete_file | 挂起并按具体路径审批，批准后移入 Windows 回收站 |
 | modify_main_branch | 在原项目或其他分支写入时提交路径和内容预览，等待决定 |
@@ -49,6 +51,8 @@ Worker 清除 API Key、管理令牌与桌面专属冲突变量。Codex 原生�
 后端以独立监督进程持有 CLI 启动器句柄并监听父进程 IPC。正常中断或主服务意外退出都会终止整棵进程树。Windows 使用 taskkill 的 /T /F，POSIX 使用独立进程组。服务重开后将上次失联的任务落为 failed；真实错误、会话 ID 和已提交事件可追溯。
 
 ## Windows 常驻
+
+`scripts/start-all.ps1` 在后端健康检查通过后写入 `server-port.pid` 和 `server.pid`，前端代理用 `web-backend-port.pid` 核对目标。自动发现要求进程仍存活。启动器会检查后端及共享包 dist 下的 JS 更新时间。
 
 先执行上述两条构建命令。手动后台启动时使用 `pwsh -File apps/server/scripts/start-daemon.ps1`。脚本返回管理进程 PID；后端 stdout/stderr 追加到 data/server.log，设置 DATA_DIR 时随数据目录移动。访问 GET /api/health 检查启动结果。
 

@@ -34,7 +34,16 @@ fieldset { padding:0; margin:0; min-width:0; border:0; }
 .count-badge { display:grid; place-items:center; min-width:22px; height:22px; border:1px solid color-mix(in srgb,var(--warn) 32%,var(--line)); border-radius:12px; color:var(--warn); background:var(--panel); font-weight:700; font-size:12px; }
 .queue-section .count-badge { margin-left:auto; }
 .queue-section li:last-child .entity-row { margin-bottom:0; }
+.history-tabs { display:flex; gap:6px; margin-bottom:14px; }
+.archive-reply { padding:7px 13px; border-bottom:1px solid var(--line); }
+.archive-reply summary { cursor:pointer; color:var(--teal); }
+.archive-reply p { margin-top:6px; max-height:110px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.archive-task-buttons { max-height:100px; overflow:auto; flex-shrink:0; }
+.archive-task-buttons [aria-pressed=true] { border-color:var(--teal); }
+.session-replay > .usage-details { flex-shrink:0; padding:7px 13px; border-bottom:1px solid var(--line); max-height:40%; overflow:auto; }
+.room-form .room-checkbox { display:flex; align-items:center; gap:7px; }
 .history-filters { grid-template-columns:minmax(0,2fr) repeat(2,minmax(0,1fr)); margin-bottom:14px; }
+.history-filters.archive-filters { grid-template-columns:minmax(0,2fr) minmax(0,1fr); }
 .history-filters label span { display:flex; align-items:center; gap:4px; }
 .history-layout { display:grid; grid-template-columns:minmax(0,1fr); gap:14px; }
 .history-layout.has-replay { grid-template-columns:minmax(0,1fr) minmax(0,1.38fr); }
@@ -84,4 +93,16 @@ fieldset { padding:0; margin:0; min-width:0; border:0; }
 .token-form label { display:flex; align-items:center; gap:6px; }
 .token-form .actions { flex-wrap:wrap; }
 .token-form input { flex:1; min-width:min(170px,100%); }
+@media (max-width:899px) {
+  .history-layout.has-replay { grid-template-columns:minmax(0,1fr); }
+  .token-form,.quota-settings { grid-template-columns:minmax(0,1fr); }
+  .token-form input { max-width:100%; }
+  .session-replay > header,.management-head,.token-form label { flex-wrap:wrap; }
+  .setting-row span,.session-replay > header strong { overflow-wrap:anywhere; }
+}
+@media (max-width:540px) {
+  .history-filters,.history-filters.archive-filters,.field-grid { grid-template-columns:minmax(0,1fr); }
+  .setting-row .path-input { width:100% !important; }
+  .settings-box .theme-picker { flex-wrap:wrap; max-width:100%; }
+}
 

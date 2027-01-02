@@ -28,5 +28,5 @@ export async function installSecurity(app: FastifyInstance, config: Config) {
     }
   });
   await app.register(cors, { origin: config.allowedOrigins, methods: ['GET','POST','PUT','PATCH','DELETE','OPTIONS'],
-    allowedHeaders: ['Authorization','Content-Type'] });
+    allowedHeaders: ['Authorization','Content-Type','Idempotency-Key'] });
 }

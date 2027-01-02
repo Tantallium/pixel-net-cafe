@@ -21,6 +21,7 @@ export class TurnEvents {
   lastMessage = '';
   session: string | null = null;
   private readonly started = Date.now();
+  private turnId?: string;
   private receipt?: { usage: unknown; turn_id?: string; at: number; raw: unknown };
   snapshot?: Counts;
   constructor(private ctx: Pick<WorkerContext, 'event' | 'externalSession' | 'verifiedModel' | 'progress'>,
@@ -36,7 +37,8 @@ export class TurnEvents {
     const usage = match?.usage ?? (resumed === this.session ? threadDelta(data.usage,previous) : this.snapshot);
     this.inputTokens = usage.input_tokens;
     this.ctx.event('status_change',{runtime:'turn.completed', ...(match ?? {
-      usageScope:'thread', resumed:resumed === this.session,
+      usageScope:'thread', resumed:resumed === this.session, turnId:data.turn_id,
+      ...(this.inputTokens === undefined && { inputUsageUnknown:true }),
     })},data.raw);
   }
   write(chunk: Buffer) {
@@ -81,10 +83,11 @@ export class TurnEvents {
         if (typeof model === 'string' || typeof effort === 'string') {
           ctx.verifiedModel(typeof model === 'string' ? model : null, typeof effort === 'string' ? effort : undefined, e);
         }
+        if (e.type === 'turn.started') this.turnId = e.turn_id ?? e.turn?.id;
         if (e.type === 'turn.completed') {
           this.completed = true;
           if (this.cli && this.session && e.usage) {
-            this.receipt = { usage:e.usage, turn_id:e.turn_id ?? e.turn?.id, at:Date.now(), raw:e };
+            this.receipt = { usage:e.usage, turn_id:e.turn_id ?? e.turn?.id ?? this.turnId, at:Date.now(), raw:e };
             break;
           }
           const count = e.usage?.input_tokens;

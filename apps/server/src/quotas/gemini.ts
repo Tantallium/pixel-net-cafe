@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -66,14 +66,28 @@ async function readAntigravityQuota(signal: AbortSignal): Promise<QuotaReading |
   delete env.GOOGLE_API_KEY;
   delete env.GOOGLE_GEMINI_BASE_URL;
   const output = await new Promise<string | null>((resolve, reject) => {
-    const proc = execFile(installed ?? executable, ['--print', '/usage', '--output-format', 'json'], {
-      cwd: homedir(), env, signal, encoding: 'utf8', windowsHide: true, maxBuffer: 512 * 1024,
-    }, (error, stdout) => {
-      if (error?.code === 'ENOENT') resolve(null);
-      else if (error) reject(new QuotaReadError('antigravity-query'));
-      else resolve(stdout);
+    // With piped stdin and no controlling terminal, agy exits when silent auth fails.
+    const proc = spawn(installed ?? executable, ['--print', '/usage', '--output-format', 'json'], {
+      cwd: homedir(), env, signal, detached: true, windowsHide: true, stdio: 'pipe',
     });
-    proc.stdin?.end();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let stderr = '';
+    proc.stdout.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= 512 * 1024) chunks.push(chunk);
+      else proc.kill();
+    });
+    proc.stderr.setEncoding('utf8').on('data', (text: string) => { stderr = (stderr + text).slice(-2048); });
+    proc.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') resolve(null);
+      else reject(new QuotaReadError('antigravity-query'));
+    });
+    proc.on('close', code => {
+      if (code === 0 && size <= 512 * 1024) resolve(Buffer.concat(chunks).toString('utf8'));
+      else reject(new QuotaReadError(/authentication required/i.test(stderr) ? 'antigravity-auth' : 'antigravity-query'));
+    });
+    proc.stdin.end();
   });
   if (output === null) return null;
   try {

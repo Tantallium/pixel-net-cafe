@@ -175,7 +175,9 @@ button.action { white-space:nowrap; }
   .workbench .work-panels { min-height:220px; }
   .workbench .identity-actions { flex-shrink:1; }
   .workbench .identity-actions .muted { display:block; max-width:10em; }
-  .workbench .worker-grid { grid-template-columns:1fr; }
+  .workbench .worker-grid { grid-template-columns:minmax(0,1fr); }
+  .workbench .work-tabs { overflow-x:auto; }
+  .workbench .drawer-top,.workbench .work-model { flex-wrap:wrap; }
   .workbench .usage-details dl { grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); }
 }
 

@@ -3,7 +3,7 @@ import { useRoomSelection } from '../stores/roomSelection';
 import { z } from 'zod';
 import type { CodexWatchAutoRoomPolicy, SystemSnapshot, PaginatedEventsResponse } from '@pixel-net-cafe/shared';
 import {
-  RoomSchema, RoomSummarySchema, CodexWatcherStatusSchema, CodexWatcherPolicyStatusSchema, CreateRoomRequestSchema, AgentSchema, ApprovalDecisionRequestSchema, ApprovalSchema, CommanderCommandRequestSchema,
+  ArchiveSearchSchema, ArchivedRoomDetailSchema, ArchivedRoomSchema, RoomSchema, RoomSummarySchema, CodexWatcherStatusSchema, CodexWatcherPolicyStatusSchema, CreateRoomRequestSchema, AgentSchema, ApprovalDecisionRequestSchema, ApprovalSchema, CommanderCommandRequestSchema,
   CommanderGoalStateSchema, CreateTaskRequestSchema, PaginatedEventsResponseSchema, ProviderQuotasStateSchema,
   RuntimeSettingsSchema, SessionSchema, SteerTaskRequestSchema, SystemSnapshotSchema, TaskDiffSummarySchema,
   TaskEventsQuerySchema, TaskFileDiffSchema, TaskSchema, UpdateCommanderGoalRequestSchema,
@@ -29,7 +29,7 @@ export class ApiRequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?: unknown, dispatchKey?: string) {
+async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?: unknown, roomId?: string, dispatchKey?: string) {
   const token = accessToken();
   const headers = new Headers();
   if (dispatchKey) headers.set('Idempotency-Key',dispatchKey);
@@ -37,7 +37,8 @@ async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', bo
   if (body !== undefined) headers.set('Content-Type', 'application/json');
   const selected = useRoomSelection.getState();
   const scoped = !/^\/(rooms|codex-watcher|health|quotas)(?:[/?]|$)/.test(path);
-  if (scoped && selected.id !== DEFAULT_ROOM_ID) path += (path.includes('?') ? '&' : '?') + 'roomId=' + key(selected.id);
+  const scopedRoom = roomId ?? selected.id;
+  if (scoped && scopedRoom !== DEFAULT_ROOM_ID) path += (path.includes('?') ? '&' : '?') + 'roomId=' + key(scopedRoom);
   const response = await fetch('/api' + path, {
     method, cache: 'no-store', headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -58,7 +59,7 @@ async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', bo
     throw new ApiRequestError(response.status, errors[response.status] ?? '本地服务请求失败，请稍后重试');
   }
   const parsed = schema.safeParse(await response.json().catch(() => null));
-  if (scoped && useRoomSelection.getState().revision !== selected.revision) throw new Error('房间已切换');
+  if (scoped && roomId === undefined && useRoomSelection.getState().revision !== selected.revision) throw new Error('房间已切换');
   if (!parsed.success) throw new Error('本地服务返回的数据格式有误');
   return parsed.data;
 }
@@ -66,17 +67,28 @@ async function request<T>(path: string, schema: z.ZodType<T>, method = 'GET', bo
 export type EventsQuery = z.input<typeof TaskEventsQuerySchema>;
 export type TaskInput = z.input<typeof CreateTaskRequestSchema>;
 
-function events(path: string, query: EventsQuery) {
+function events(path: string, query: EventsQuery, roomId?: string) {
   const params = new URLSearchParams();
   for (const [name, value] of Object.entries(TaskEventsQuerySchema.parse(query))) {
     if (value !== undefined) params.set(name, String(value));
   }
-  return request(path + '/events?' + params, PaginatedEventsResponseSchema)
+  return request(path + '/events?' + params, PaginatedEventsResponseSchema, 'GET', undefined, roomId)
     .then((page) => page as PaginatedEventsResponse);
 }
 
 export const client = {
   rooms: () => request('/rooms', RoomSummarySchema.array()),
+  archivedRooms: (search: z.input<typeof ArchiveSearchSchema>) => {
+    const params = new URLSearchParams();
+    const { provider, q } = ArchiveSearchSchema.parse(search);
+    if (provider) params.set('provider', provider);
+    if (q) params.set('q', q);
+    return request('/rooms/archived' + (params.size ? '?' + params : ''), ArchivedRoomSchema.array());
+  },
+  archiveDetail: (id: string, goalId?: string) => request('/rooms/' + key(id) + '/archive' +
+    (goalId ? '?goalId=' + key(goalId) : ''), ArchivedRoomDetailSchema),
+  resumeRoom: (id: string) => request('/rooms/' + key(id) + '/resume', RoomSchema, 'POST', {}),
+  setRoomAutoArchive: (id: string, autoArchive: boolean) => request('/rooms/' + key(id), RoomSchema, 'PATCH', { autoArchive }),
   createRoom: (body: z.input<typeof CreateRoomRequestSchema>) =>
     request('/rooms', RoomSchema, 'POST', CreateRoomRequestSchema.parse(body)),
   archiveRoom: (id: string) => request('/rooms/' + key(id), RoomSchema, 'DELETE'),
@@ -90,12 +102,13 @@ export const client = {
   agents: () => request('/agents', AgentSchema.array()),
   tasks: () => request('/tasks', TaskSchema.array()),
   task: (id: string) => request('/tasks/' + key(id), TaskSchema),
-  usage: (scope: 'tasks' | 'sessions', id: string) => request('/' + scope + '/' + key(id) + '/usage', UsageSummarySchema),
+  usage: (scope: 'tasks' | 'sessions', id: string, roomId?: string) =>
+    request('/' + scope + '/' + key(id) + '/usage', UsageSummarySchema, 'GET', undefined, roomId),
   agent: (id: string) => request('/agents/' + key(id), AgentSchema),
   sessions: () => request('/sessions', SessionSchema.array()),
   approvals: () => request('/approvals', ApprovalSchema.array()),
-  events: (id: string, query: EventsQuery = {}) => events('/tasks/' + key(id), query),
-  sessionEvents: (id: string, query: EventsQuery = {}) => events('/sessions/' + key(id), query),
+  events: (id: string, query: EventsQuery = {}, roomId?: string) => events('/tasks/' + key(id), query, roomId),
+  sessionEvents: (id: string, query: EventsQuery = {}, roomId?: string) => events('/sessions/' + key(id), query, roomId),
   diffSummary: (id: string) => request('/tasks/' + key(id) + '/diff/summary', TaskDiffSummarySchema),
   diffFile: (id: string, path: string) => request('/tasks/' + key(id) + '/diff/file?path=' + key(path), TaskFileDiffSchema),
   decide: (id: string, body: z.input<typeof ApprovalDecisionRequestSchema>) =>
@@ -106,7 +119,7 @@ export const client = {
   dispatch: (body: TaskInput, commander = false) => {
     // Older running backends can ignore the header while retaining their strict JSON schema.
     const {idempotencyKey, ...input} = CreateTaskRequestSchema.parse(body);
-    return request(commander ? '/commander/dispatch' : '/tasks', TaskSchema, 'POST', input, idempotencyKey);
+    return request(commander ? '/commander/dispatch' : '/tasks', TaskSchema, 'POST', input, undefined, idempotencyKey);
   },
   steer: (id: string, instruction: string) =>
     request('/tasks/' + key(id) + '/steer', TaskSchema, 'POST', SteerTaskRequestSchema.parse({ instruction })),

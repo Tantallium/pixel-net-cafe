@@ -9,9 +9,9 @@ import { handleRpc } from '../src/mcp/stdioServer.js';
 import { setup } from './helpers.js';
 import { project } from './wave2-fixtures.js';
 
-function startStdio(address: URL, roomEnv?: string, args: string[] = []) {
+function startStdio(address: URL, roomEnv?: string, args: string[] = [], env: NodeJS.ProcessEnv = {}) {
   const stdio = spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('../src/mcp/stdioServer.ts',import.meta.url)), ...args],
-    { env:{ ...process.env, PIXEL_NET_CAFE_ROOM_ID:roomEnv, PIXEL_NET_CAFE_PORT:address.port,PIXEL_NET_CAFE_TOKEN:'local-test' }, windowsHide:true,
+    { env:{ ...process.env, PIXEL_NET_CAFE_ROOM_ID:roomEnv, PIXEL_NET_CAFE_PORT:address.port,PIXEL_NET_CAFE_TOKEN:'local-test', ...env }, windowsHide:true,
       stdio:['pipe','pipe','inherit'] });
   const stream = createInterface({ input:stdio.stdout })[Symbol.asyncIterator]();
   let seq = 0;
@@ -29,6 +29,19 @@ function startStdio(address: URL, roomEnv?: string, args: string[] = []) {
     await closed;
   } };
 }
+
+it('resolves stdio via explicit port, then loopback URL and rejects remote or credentialed URLs', async () => {
+  const s = await setup();
+  const address = new URL(await s.app.listen({host:'127.0.0.1',port:0}));
+  for (const [port,url,valid] of [[address.port,'https://example.invalid',true],
+    [undefined,address.href,true],[undefined,'https://example.invalid',false],[undefined,'http://user@localhost',false]] as const) {
+    const client = startStdio(address,undefined,[],{PIXEL_NET_CAFE_PORT:port,PIXEL_NET_CAFE_URL:url});
+    try {
+      if (valid) expect((await client.rpc('tools/list')).tools.length).toBeGreaterThan(0);
+      else await expect(client.rpc('tools/list')).rejects.toThrow('仅允许本机');
+    } finally { await client.close(); }
+  }
+});
 
 it.each(['http','stdio'])('executes and rejects each commander tool through %s', async transport => {
   const s = await setup({ config:project(), token:'local-test' });

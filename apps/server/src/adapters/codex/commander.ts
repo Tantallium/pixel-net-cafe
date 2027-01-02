@@ -64,8 +64,8 @@ export class CodexCliCommander implements CommanderAdapter {
         prompt, true, proc => { child = proc; }, payload => this.events.append({ source: 'codex', type: 'status_change', payload }), turn);
       cancellation.throwIfAborted();
       if (!turn.lastMessage.trim() || !turn.session) throw new Error('Codex 缺少回复或会话编号');
-      const result = await commanderAction(turn.lastMessage, tools, signal);
       acknowledge();
+      const result = await commanderAction(turn.lastMessage, tools, signal);
       return redact({ status: 'available', response: turn.lastMessage, sessionId: turn.session, result,
         workers: this.agents.list().filter(a => a.role === 'worker') });
     } catch (err) {

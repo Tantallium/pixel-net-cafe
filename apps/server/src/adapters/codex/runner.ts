@@ -15,9 +15,8 @@ class ContinuationBudget {
   private tokens = 0;
   private repeats = 0;
   private last?: { action:string; result:string };
-  constructor(private config: Config) {}
   async check(ctx: WorkerContext, events: TurnEvents, result: string | null, steered: boolean) {
-    const {workerTurnBudget,workerInputTokenBudget,workerRepeatLimit} = this.config;
+    const {workerTurnBudget,workerInputTokenBudget,workerRepeatLimit} = ctx.budgets();
     this.turns++;
     this.tokens += events.inputTokens ?? 0;
     const action = events.lastMessage;
@@ -67,7 +66,7 @@ export class CodexCliWorkerRunner implements WorkerRunner {
     const cli = (args: string[], input = '', events?: TurnEvents) =>
       run(js ? process.execPath : entry, js ? [entry, ...args] : args, input, events);
     const done = (async () => {
-      const budget = new ContinuationBudget(c);
+      const budget = new ContinuationBudget();
       let previous: TurnEvents['snapshot'];
       let prompt: string | undefined = ctx.task.title + '\n' + ctx.task.description + '\n' + instructions;
       while (prompt !== undefined) {

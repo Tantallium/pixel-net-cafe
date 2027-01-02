@@ -5,8 +5,27 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Room } from '@pixel-net-cafe/shared';
 import { ExternalRunEventsRequestSchema, ExternalRunStartRequestSchema } from '@pixel-net-cafe/protocol';
-import { createNetCafeBridge } from '../../../scripts/netcafe-bridge.mjs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { launcherPort, createNetCafeBridge } from '../../../scripts/netcafe-bridge.mjs';
 import { setup } from './helpers.js';
+
+it('discovers custom backend ports only while the launcher PID is live', () => {
+  const dir = mkdtempSync(join(tmpdir(),'pnc-ports-'));
+  vi.stubEnv('PIXEL_NET_CAFE_DATA_DIR', dir);
+  const write = (file:string, n:number) => writeFileSync(join(dir,file+'.pid'),String(n));
+  write('web-backend-port',15321);
+  expect(launcherPort()).toBe(4320);
+  write('server',process.pid);
+  expect(launcherPort()).toBe(15321);
+  for (const port of [1,4320,65535,0,65536]) {
+    write('server-port',port);
+    expect(launcherPort()).toBe(port > 0 && port <= 65535 ? port : 15321);
+  }
+  write('server',2147483647);
+  expect(launcherPort()).toBe(4320);
+});
 
 async function loopback(listener: RequestListener) {
   const server = createServer(listener).listen(0, '127.0.0.1');
@@ -24,6 +43,29 @@ async function loopback(listener: RequestListener) {
 
 beforeEach(() => vi.stubEnv('PIXEL_NET_CAFE_ROOM_ID', undefined));
 afterEach(() => vi.unstubAllEnvs());
+
+it('reconnects a local run after offline startup and drains the buffered message once', async () => {
+  for (const suffix of ['BRIDGE','URL','PORT']) vi.stubEnv('PIXEL_NET_CAFE_'+suffix, undefined);
+  vi.useFakeTimers();
+  const calls: {url:string; body:any}[] = [];
+  vi.stubGlobal('fetch', async (url: URL, init: RequestInit) => {
+    calls.push({url:url.pathname,body:JSON.parse(String(init.body))});
+    if (calls.length <= 2) throw new TypeError('offline');
+    return Response.json({taskId:'reconnected'});
+  });
+  try {
+    const bridge = createNetCafeBridge({});
+    await bridge.start();
+    bridge.onLine(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'training'}}));
+    await vi.advanceTimersByTimeAsync(10001);
+    await bridge.finish({status:'completed'});
+    expect(new Set(calls.slice(0,3).map(c=>c.body.runKey)).size).toBe(1);
+    expect(calls.filter(c=>c.url.endsWith('/events')).map(c=>c.body.events)).toEqual([
+      [{type:'message',payload:{text:'training'}}],
+    ]);
+    expect(calls.at(-1)?.url).toMatch(/reconnected\/finish$/);
+  } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
 
 it.each(['request', 'config', 'environment'])('routes start, events and finish to the %s room', async source => {
   vi.stubEnv('PIXEL_NET_CAFE_BRIDGE', undefined);
@@ -228,7 +270,7 @@ it('posts start, ordered throttled event batches and finish to a loopback server
     expect(calls[4].body).toMatchObject({ logicalTaskId: calls[4].body.runKey, commanderModel: 'Gemini environment', commanderReasoningEffort: 'low' });
     expect(calls[4].authorized).toBe(false);
     await fallback.finish({ status: 'completed' });
-    vi.stubEnv('PIXEL_NET_CAFE_URL', undefined);
+    vi.stubEnv('PIXEL_NET_CAFE_URL', 'http://127.0.0.1:1');
     vi.stubEnv('PIXEL_NET_CAFE_PORT', new URL(mock.url).port);
     const byPort = createNetCafeBridge();
     await byPort.start();

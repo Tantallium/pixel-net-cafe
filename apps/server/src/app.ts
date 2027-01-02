@@ -23,7 +23,9 @@ export async function createServer(options: {
 } = {}) {
   const config = ConfigSchema.parse(options.config ?? loadConfig());
   const app = Fastify();
-  const db = openDatabase(config.dbPath);
+  const { workerTurnBudget, workerInputTokenBudget, workerRepeatLimit } = config;
+  const budgets = { workerTurnBudget, workerInputTokenBudget, workerRepeatLimit };
+  const db = openDatabase(config.dbPath, budgets);
   const runner = options.runner ?? (config.workerMode === 'cli' ? new CodexCliWorkerRunner(config) : undefined);
   const liveQuotaProvider: QuotaProvider = (provider, signal) =>
     provider === 'codex' ? readCodexQuota(config, signal) : readGeminiQuota(signal);
@@ -35,7 +37,7 @@ export async function createServer(options: {
   try {
     events.atomic(() => {
       agents.initialize({ ...config, defaultCommanderReasoningEffort: null });
-      const created = db.orm.insert(runtimeSettings).values({ singleton: 1, maxConcurrency: DEFAULT_MAX_CONCURRENCY,
+      const created = db.orm.insert(runtimeSettings).values({ singleton: 1, ...budgets, maxConcurrency: DEFAULT_MAX_CONCURRENCY,
         defaultWorkspace: config.defaultWorkspace, defaultWorkerModel: config.defaultWorkerModel,
         defaultWorkerReasoningEffort: config.defaultWorkerReasoningEffort, worktreeIsolationEnabled: true,
         serverVersion: SERVER_VERSION, updatedAt: Date.now() }).onConflictDoNothing().run();
@@ -66,6 +68,7 @@ export async function createServer(options: {
     const start = () => {
       for (const room of rooms.list()) rooms.scope(room.id).manager.recover(config.codexWatchMode === 'auto',watcher);
       watcher.start();
+      rooms.startArchives();
     };
     if (options.recoverOnListen) app.addHook('onListen', async () => start());
     await app.ready();

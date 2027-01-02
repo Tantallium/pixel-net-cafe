@@ -20,7 +20,7 @@ export function TasksPage() {
   const hasSnapshot = useEntityStore((s) => s.hasSnapshot);
   const queueKnown = hasSnapshot || request.ready;
   const [creating, setCreating] = useState(false);
-  const all = request.tasks;
+  const all = request.tasks.filter(task => task.archivedAt == null);
   const queue = all.filter((task) => task.status === 'queued').sort((a, b) => {
     const aIndex = queueOrder?.indexOf(a.id) ?? -1;
     const bIndex = queueOrder?.indexOf(b.id) ?? -1;

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { git } from '../../worktree/index.js';
@@ -57,7 +57,12 @@ export async function handleAction(message: string, ctx: WorkerContext, cwd: str
   let result = 'ok';
   switch (a.op) {
     case 'list': result = JSON.stringify(readdirSync(path!).filter(n => n !== '.git')); break;
-    case 'read': result = readFileSync(path!, 'utf8'); break;
+    case 'read': {
+      const file = statSync(path!);
+      if (!file.isFile() || file.size > 2 * 1024 * 1024) throw new Error('read 仅支持不超过 2 MiB 的普通文件');
+      result = readFileSync(path!, 'utf8');
+      break;
+    }
     case 'write':
       if (category === 'write_worktree' && !inTaskBranch()) throw new Error('任务分支已变化');
       if (existsSync(path!) && lstatSync(path!).nlink > 1) throw new Error('拒绝写入多重硬链接');
@@ -77,10 +82,10 @@ export async function handleAction(message: string, ctx: WorkerContext, cwd: str
       break;
     }
     case 'command': result = await sandbox(a.argv); break;
-    case 'publish': result = await command('git', ['-c','core.hooksPath=NUL','push','origin','HEAD']); break;
+    case 'publish': result = await command('git', ['-c','core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'),'push','origin','HEAD']); break;
   }
   ctx.event('tool_end', a.op === 'read'
-    ? { name: a.op, target, length: result.length, truncated: result.length > 0 }
+    ? { name: a.op, target, length: result.length, truncated: a.offset + pageSize < result.length }
     : { name: a.op, target, ...(a.op === 'test' && {projectTest:'passed'}), result: result.slice(0,32000) });
   if (a.op === 'read' || a.op === 'list') return page(result,a.offset);
   return result.length <= pageSize ? result : '[仅返回末尾 ' + pageSize + ' 个字符]\n' + result.slice(-pageSize);

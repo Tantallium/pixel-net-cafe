@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, commanderGoals, desc, eq, progressReports, sql, tasks, type CafeDatabase } from '@pixel-net-cafe/database';
 import { UpdateCommanderGoalRequestSchema } from '@pixel-net-cafe/protocol';
-import type { CodexWatcherStatus, CommanderGoalState, RoomSummary, SystemSnapshot } from '@pixel-net-cafe/shared';
+import { DEFAULT_ROOM_ID, type CodexWatcherStatus, type CommanderGoalState, type RoomSummary, type SystemSnapshot } from '@pixel-net-cafe/shared';
 import type { z } from 'zod';
 import { AgentManager } from '../agents/index.js';
 import { ApprovalService } from '../approvals/index.js';
@@ -31,7 +31,8 @@ export class SnapshotService {
     return { ...this.goalSummary(), history: history.map(row => ({ ...row, goal: redactText(row.goal) })) };
   }
   goalSummary() {
-    const current = this.db.orm.select().from(commanderGoals).where(eq(commanderGoals.roomId, this.store.roomId)).orderBy(desc(sql`rowid`)).limit(1).get();
+    const current = this.store.latestGoal();
+    if (current?.archivedAt != null) return { currentGoal: '', completedSubtasks: 0, totalSubtasks: 0, updatedAt: current.archivedAt };
     const counts = this.store.goalProgress(current?.id ?? null);
     const standalone = !!current?.rootTurnOutcome && counts.total === 0;
     const completed = current?.completedSubtasks ?? (standalone ? Number(current.rootTurnOutcome === 'completed') : counts.completed);
@@ -42,25 +43,33 @@ export class SnapshotService {
   }
   setGoal(input: z.infer<typeof UpdateCommanderGoalRequestSchema>, announce = true, source?: 'owner' | 'codex-watch') {
     return this.events.atomic(() => {
-      const current = this.goal();
+      const current = this.store.latestGoal();
       if (input.completedSubtasks !== undefined && input.totalSubtasks !== undefined && input.completedSubtasks > input.totalSubtasks)
         throw new ApiError(400, 'VALIDATION_ERROR', '已完成数超过子任务总数');
       const next = { ...input, goal: redactText(input.goal), updatedAt: Date.now() };
-      if (current.history[0] && current.currentGoal === next.goal) {
-        this.db.orm.update(commanderGoals).set(next).where(eq(commanderGoals.id, current.history[0].id)).run();
+      if (current && current.archivedAt == null && redactText(current.goal) === next.goal) {
+        this.db.orm.update(commanderGoals).set(next).where(eq(commanderGoals.id, current.id)).run();
       } else this.db.orm.insert(commanderGoals).values({ ...next, roomId: this.store.roomId, id: randomUUID() }).run();
       const goal = this.goal();
       if (announce) this.events.append({ type: 'plan_update', payload: { goal, ...(source && { source }) } });
       return goal;
     });
   }
+  taskGoal(title: string, preferred?: string | null) {
+    if (preferred === null && this.store.roomId !== DEFAULT_ROOM_ID) return preferred;
+    if (preferred != null && !this.db.orm.select({ archivedAt: commanderGoals.archivedAt })
+      .from(commanderGoals).where(eq(commanderGoals.id, preferred)).get()?.archivedAt) return preferred;
+    const current = this.store.latestGoal();
+    if (current && current.archivedAt == null) return current.id;
+    if (this.store.roomId !== DEFAULT_ROOM_ID) return preferred;
+    return this.setGoal({ goal: title.slice(0, 500) }, false).history[0].id;
+  }
   observedProgress(done: boolean, hasWorkers = false, rootTurnOutcome?: CommanderGoalState['rootTurnOutcome']) {
     return this.events.atomic(() => this.updateObservedProgress(done, hasWorkers, rootTurnOutcome));
   }
   private updateObservedProgress(done: boolean, hasWorkers: boolean, rootTurnOutcome: CommanderGoalState['rootTurnOutcome']) {
-    const current = this.db.orm.select().from(commanderGoals).where(eq(commanderGoals.roomId, this.store.roomId))
-      .orderBy(desc(sql`rowid`)).limit(1).get();
-    if (!current) return;
+    const current = this.store.latestGoal();
+    if (!current || current.archivedAt != null) return;
     // Old watchers recorded standalone counts alongside a summary-only progress event.
     const legacy = current.totalSubtasks === 1 && !!this.db.sqlite.prepare(
       'select 1 from commander_goals g where g.id=? and '+legacyObservedCounts).get(current.id);

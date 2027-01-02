@@ -18,7 +18,8 @@ function savedBoundary(store: TaskStore, session: string, task: string | null, t
 
 type Row = UsageEvent & { sessionId:string; taskId:string|null; timestamp:number; sequence:number };
 async function reconcileCli(store: TaskStore, samples: Row[]) {
-  let thread: string | undefined, started = 0;
+  let thread: string | undefined, started = 0, startedSequence = 0;
+  let currentTurn: { id?:string; taskId:string|null } | undefined;
   const previous = new Map<string, {taskId:string|null; snapshot:Counts}>();
   const cache = new Map<string, Awaited<ReturnType<typeof cliMeters>>>();
   // One long run can use the full replay allowance. Multiple files share it.
@@ -39,8 +40,13 @@ async function reconcileCli(store: TaskStore, samples: Row[]) {
     if (raw?.type === 'thread.started' && data?.runtime === raw.type) {
       thread = raw.thread_id;
       started = row.timestamp;
+      startedSequence = row.sequence;
+      currentTurn = undefined;
       continue;
     }
+    if (data?.runtime === 'turn.started') currentTurn = {id:data.turnId ?? raw?.turn_id, taskId:row.taskId};
+    const turnId = data?.turnId ?? raw?.turn_id ?? (currentTurn?.taskId === row.taskId ? currentTurn.id : undefined);
+    if (data?.runtime === 'turn.completed' || data?.runtime === 'turn.failed') currentTurn = undefined;
     if (thread && data?.runtime === 'token_count') previous.delete(thread);
     // The bridge binds the thread to the session, without a thread.started event.
     // Only reconcile an actual CLI receipt, never an estimate from time or file size.
@@ -50,7 +56,10 @@ async function reconcileCli(store: TaskStore, samples: Row[]) {
       if (task.externalSource === 'run-codex' && task.sessionId === row.sessionId && task.status === 'completed'
         && task.startedAt != null && !task.resultUnconfirmed) {
         const id = store.session(row.sessionId).externalSessionId;
-        const match = id && matchMeter(await meters(row,id),data.usage,task.startedAt,row.timestamp,data.turnId);
+        const after = store.db.sqlite.prepare(`select max(t.completed_at) from tasks t join sessions s on s.id=t.session_id
+          where t.room_id=? and s.external_session_id=? and t.id<>? and t.completed_at<=?`)
+          .pluck().get(store.roomId,id,task.id,task.startedAt) as number | null;
+        const match = id && matchMeter(await meters(row,id),data.usage,task.startedAt,row.timestamp,turnId,{after:after ?? 0});
         if (match) row.payload = {...data,...match};
       }
       continue;
@@ -59,17 +68,20 @@ async function reconcileCli(store: TaskStore, samples: Row[]) {
     const prior = previous.get(thread);
     previous.set(thread,{taskId:row.taskId,snapshot:counts(raw.usage)});
     if (!raw.usage || (data.usageScope === 'turn' && counts(data.usage).requests !== undefined)) continue;
-    const matched = matchMeter(await meters(row,thread),raw.usage,started,row.timestamp,data.turnId ?? raw.turn_id);
+    const matched = matchMeter(await meters(row,thread),raw.usage,started,row.timestamp,turnId);
     if (matched) { row.payload = { ...data,...matched }; continue; }
     if (data.usageScope === 'turn') continue;
     const resumed = data.resumed ?? (!!prior || !!store.db.sqlite.prepare(`select 1 from events
-      where room_id=? and session_id=? and timestamp<? and type='status_change'
+      where room_id=? and session_id=? and sequence<? and type='status_change'
         and json_extract(payload,'$.runtime')='thread.started' and json_extract(payload,'$.externalSessionId')=? limit 1`)
-      .get(store.roomId,row.sessionId,started,thread));
+      .get(store.roomId,row.sessionId,startedSequence,thread));
     if (resumed) row.payload = { ...data, usageScope:'turn',
       usage:threadDelta(raw.usage,prior?.taskId === row.taskId ? prior.snapshot : undefined) };
   }
 }
+
+type Summary = ReturnType<typeof summarizeUsage>;
+const caches = new WeakMap<TaskStore['db'], Map<string,{expires:number; value:Promise<Summary>}>>();
 
 // Only read metering records from this room, never whole tool logs or other sessions.
 export async function readUsage(store: TaskStore, field: 'taskId' | 'sessionId', id: string) {
@@ -78,6 +90,28 @@ export async function readUsage(store: TaskStore, field: 'taskId' | 'sessionId',
   const incomplete = task ? task.status !== 'completed' || !!task.resultUnconfirmed || !!task.errorMessage
     : session?.status !== 'completed' && !!store.db.sqlite.prepare(`select 1 from agents where room_id=? and id=?
       and (role='worker' or status<>'idle')`).get(store.roomId,session?.agentId);
+  const latest = store.db.sqlite.prepare(`select max(sequence) from events where room_id=? and
+    ${field === 'taskId' ? 'task_id' : 'session_id'}=?`).pluck().get(store.roomId,id);
+  const key = JSON.stringify([store.roomId,field,id,latest,incomplete]);
+  let cache = caches.get(store.db);
+  if (!cache) caches.set(store.db,cache = new Map());
+  const hit = cache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.value;
+  const entry = {expires:Infinity, value:computeUsage(store,field,id,incomplete)};
+  cache.set(key,entry);
+  if (cache.size > 128) cache.delete(cache.keys().next().value!);
+  try {
+    const result = await entry.value;
+    // Incomplete evidence may arrive without a new event when the watcher catches up.
+    if (incomplete || result.status !== 'complete') entry.expires = Date.now()+2000;
+    return result;
+  } catch (error) {
+    cache.delete(key);
+    throw error;
+  }
+}
+
+async function computeUsage(store:TaskStore,field:'taskId'|'sessionId',id:string,incomplete:boolean) {
   const samples = store.db.orm.select({ id:events.id, sequence:events.sequence, timestamp:events.timestamp, source:events.source, type:events.type,
     sessionId:events.sessionId, taskId:events.taskId, payload:events.payload, rawPayload:events.rawPayload })
     .from(events).where(and(eq(events.roomId,store.roomId), eq(events[field],id), sql`(

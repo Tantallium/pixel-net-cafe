@@ -9,6 +9,8 @@
 
 安装 Node.js 和 Git，在仓库根目录运行 `npm ci`、`npm run build`。Windows 可执行 `pwsh -File scripts/start-all.ps1`，默认打开 `http://127.0.0.1:5173`；也可分别运行 `npm run dev:server` 与 `npm run dev:web`。后端默认端口为 4320。
 
+Windows 启动器会复用当前实例，默认端口不可用时依次探测 14320–14329，也可用 `-BackendPort` 指定端口。后端就绪后，启动器在数据目录写入 `server-port.pid`，前端代理另用 `web-backend-port.pid`。MCP stdio 和桥接的环境变量优先级为 `PIXEL_NET_CAFE_PORT`、`PIXEL_NET_CAFE_URL`，未设置时按存活的 `server.pid` 读取端口记录，最后回退到 4320。stdio 只接受本机 HTTP(S) 地址。
+
 运行配置通过进程环境变量提供，参见 [.env.example](.env.example) 和 [运行时配置](docs/SECURITY.md)。示例文件列出配置项，不会被服务自动加载。Codex CLI 和 Gemini CLI 使用本机已安装并登录的运行入口。Windows 默认沿用当前进程桌面；指定桌面时设置 `PIXEL_NET_CAFE_DESKTOP_LAUNCHER` 为本机启动器脚本路径。
 
 ## 工作区结构
@@ -41,6 +43,8 @@
 - run-codex 桥依次使用 `request.roomId`、`config.roomId`、`PIXEL_NET_CAFE_ROOM_ID` 中首个已设置的值。同一次运行的 start、events 和 finish 都发往该房间。两种入口均可省略房间号，继续使用默认大厅 `room-gemini`。
 
 ## 工位结束后通知店长
+
+在「系统设置 → 后端运行设置」按房间调整托管工作代理的 CLI 轮数、输入 Token 和连续重复次数。0 关闭对应限制，保存后在下次续接前检查。已有数据库首次升级时从环境配置补入缺失值。
 
 店长派单后可以结束本轮。网吧在任务结束或失联时将一条回执写入「店长工作台 → 对话与汇总」。点击「查看任务」可核对日志与用量。审批仍进入审批中心。进度、心跳和页面刷新都由本地服务处理，收到回执也不会单独启动模型。
 

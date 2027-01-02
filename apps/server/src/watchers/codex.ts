@@ -1,4 +1,5 @@
 import { existsSync, statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -6,10 +7,12 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Config } from '@pixel-net-cafe/config';
 import { DEFAULT_ROOM_ID, type AgentEvent, type CodexWatchAutoRoomPolicy, type CodexWatcherStatus, type Room, type Task } from '@pixel-net-cafe/shared';
 import type { RoomManager } from '../rooms/index.js';
-import { codexTokenInfo } from '../usage/index.js';
 import { redact, redactText } from '../security/redact.js';
-import { directoryKey, realpathWithin, within } from '../security/policy.js';
-import { beginRolloutScan, checkHandoffLine, commandReceipt, hasVerifiedHeader, HeaderPending, IndexCatalog, JsonlDiscovery, newCursor, openRollout, readLines, RolloutProof, sourceInfo, transition, type Cursor, type RecordLine, type ScanBudgets, type Thread } from './source.js';
+import { directoryKey, within } from '../security/policy.js';
+import { ApiError } from '../errors.js';
+import { codexTokenInfo } from '../usage/index.js';
+import type { Boundary as MeterBoundary } from '../usage/cli.js';
+import { beginRolloutScan, checkHandoffLine, commandReceipt, hasVerifiedHeader, HeaderPending, IndexCatalog, JsonlDiscovery, newCursor, openRollout, sessionPath, readLines, RolloutProof, sourceInfo, transition, type Cursor, type RecordLine, type ScanBudgets, type Thread } from './source.js';
 
 type Scope = ReturnType<RoomManager['scope']>;
 type OpenRollout = Awaited<ReturnType<typeof openRollout>>;
@@ -94,13 +97,15 @@ export class CodexAutoWatcher {
     this.autoRoomPolicy = config.codexWatchAutoRoomPolicy;
     this.home = resolve(config.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'));
     this.sourceKey = directoryKey(this.home);
-    if (config.codexWatchMode === 'auto') rooms.meter = {home:this.home,boundary:id => rooms.watchBoundary?.(id)};
+    if (config.codexWatchMode === 'auto') rooms.meter = {home:this.home,boundary:id => rooms.watchBoundary?.(id) ??
+      this.db.prepare(`select path, byte_offset as offset, json_extract(metadata,'$.position.fileKey') as fileKey
+        from codex_watch_cursors where thread_id=?`).get(id) as MeterBoundary | undefined};
     rooms.onWatcherReplay = () => { if (this.running) void this.queueScan('replay'); };
     rooms.watchBoundary = id => {
       const candidate = this.paths.get(id);
       if (!this.running || !candidate) return;
       try {
-        const path = realpathWithin(join(this.home, 'sessions'), candidate);
+        const path = sessionPath(this.home, candidate);
         const st = statSync(path, { bigint: true });
         return { path, fileKey: [st.dev, st.ino, st.birthtimeNs].join('/'), offset: Number(st.size) };
       } catch { return; }
@@ -322,6 +327,14 @@ export class CodexAutoWatcher {
       catch (err) { this.error = '私有索引清理：' + clean(String(err), 300); }
     }
     const tracked = [...pendingPaths.values(), ...[...this.followed.values()].map(s => s.path)];
+    const archivedRoots = this.db.prepare(`select c.path, c.byte_offset, r.archived_at
+      from codex_watch_cursors c join rooms r on r.id=c.room_id and r.external_thread_id=c.thread_id
+      where r.status='archived' and r.archive_reason='completed'`).all() as
+      {path:string;byte_offset:number;archived_at:number}[];
+    for (const root of archivedRoots) {
+      const file = await stat(root.path).catch(() => undefined);
+      if (file && (file.size > root.byte_offset || file.mtimeMs >= root.archived_at)) tracked.push(root.path);
+    }
     const paths = new Set([...sleepers.values()].map(s => s.path));
     if (full) tracked.push(...paths);
     const threads = await this.discovery.discover(this.home, since, tracked, paths,this.budgets);
@@ -571,7 +584,10 @@ export class CodexAutoWatcher {
           }
           continue;
         }
-        if (t === root && this.autoRoomPolicy === 'subagents' && !this.rooms.findOwnerRoomByCommanderThread(root.id)) continue;
+        if (t === root && this.autoRoomPolicy === 'subagents') {
+          const bound = this.rooms.findExternal(root.id);
+          if (!bound || (bound.status === 'archived' && bound.archiveReason !== 'completed')) continue;
+        }
         const files: OpenRollout[] = [];
         try {
           let invalid: Thread | undefined;
@@ -606,6 +622,15 @@ export class CodexAutoWatcher {
             if (!takeover) { defer(t,chain); continue; }
           }
           let existing = this.rooms.findExternal(root.id);
+          if (existing?.provider === 'codex' && existing.status === 'archived' && existing.archiveReason === 'completed') {
+            if (!(await hasVerifiedHeader(rootFile))) { defer(t,chain); continue; }
+            await this.sync(root,existing,rootFile,rootStart,owners.get(root.id)?.task);
+            existing = this.rooms.findExternal(root.id);
+            if (existing?.status === 'active') {
+              synced.add(root.id);
+              if (t === root) continue;
+            }
+          }
           if (existing && (existing.status !== 'active' || existing.provider !== 'codex')) { this.pendingFamilies.delete(t.id); continue; }
           const needsFirst = t !== root && !synced.has(root.id) && (existing
             ? !this.db.prepare('select 1 from codex_watch_cursors where thread_id=? and room_id=?').get(root.id,existing.id)
@@ -643,6 +668,13 @@ export class CodexAutoWatcher {
           }
           this.pendingFamilies.delete(t.id);
         } catch (err) {
+          // An inactive room can outlive its rollout. Keep its cursor for a later restore.
+          if (err instanceof ApiError && err.status === 400 && t.updated < since &&
+              chain.length === 1 && !this.followed.get(t.id)?.active &&
+              !statSync(resolve(this.home, t.path), { throwIfNoEntry: false })) {
+            this.pendingFamilies.delete(t.id);
+            continue;
+          }
           defer(t,chain);
           if (!(err instanceof HeaderPending || err instanceof OwnershipChanged)) this.error = clean(String(err), 500);
         } finally { await Promise.all(files.map(opened => opened.file.close())); }
@@ -831,7 +863,16 @@ export class CodexAutoWatcher {
       }
       return changedAt;
     },opened.budget);
-    if (!this.running || this.rooms.get(room.id).status !== 'active') return;
+    if (!this.running) return;
+    const current = this.rooms.get(room.id);
+    if (current.status === 'archived') {
+      const freshStart = !t.parent && current.archiveReason === 'completed' && cursor.backtrack === undefined &&
+        chunk.lines.some(({ record, end }) => record.type === 'event_msg' && record.payload.type === 'task_started' &&
+          (before && !moved && cursor.generation === s.cursor.generation ? end > before :
+            Date.parse(record.timestamp ?? '') >= (current.archivedAt ?? current.updatedAt)));
+      if (!freshStart) return;
+      room = this.rooms.resume(room.id, true);
+    }
     if (!t.parent && room.autoManaged && this.rooms.pendingCommands.size) {
       const receipt = this.pendingReceipt(chunk);
       if (receipt) {
@@ -1013,6 +1054,9 @@ export class CodexAutoWatcher {
             if (!stateOnly && text && text !== state.lastMessage && !savedReply(p.last_agent_message,record.timestamp) && !local) this.emit(scope, state, end, record, { type: 'message', payload: { text } });
             if (child && state.taskId && state.terminal && end <= (cursor.legacyReplayEnd ?? -1))
               scope.manager.settleReleasedWatch(state.id,state.taskId,result,true);
+            if (!child && !local && (state.active || state.staleReleased)) {
+              this.rooms.noteCompletion(room.id, result === 'completed' ? Date.now() : null);
+            }
             this.finish(scope, state, result);
             state.commandTurn = false;
             continue;

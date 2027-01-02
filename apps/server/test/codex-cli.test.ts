@@ -22,8 +22,44 @@ it('bounds worker reads and lets workers continue without splitting a surrogate 
   const read = (offset:number) => handleAction(JSON.stringify({pncAction:{op:'read',path:'sample.txt',offset}}),ctx,
     defaultWorkspace,new AbortController().signal,vi.fn(),vi.fn());
   expect(await read(0)).toContain('offset=15999');
+  expect(ctx.event).toHaveBeenLastCalledWith('tool_end',expect.objectContaining({truncated:true}));
   expect(await read(15999)).toBe('🖥️中文末尾');
+  expect(ctx.event).toHaveBeenLastCalledWith('tool_end',expect.objectContaining({truncated:false}));
+  writeFileSync(join(defaultWorkspace,'sample.txt'),Buffer.alloc(2*1024*1024+1));
+  await expect(read(0)).rejects.toThrow('2 MiB');
   expect(JSON.stringify((ctx.event as ReturnType<typeof vi.fn>).mock.calls)).not.toContain('中文末尾');
+});
+
+it('selects the platform null device for approved publish without executing git',async()=>{
+  const {defaultWorkspace} = project();
+  const ctx = {event:vi.fn(),ready:vi.fn(),options:{mode:'change'},task:{title:'fixture'},
+    approval:async()=>({status:'approved'})} as unknown as WorkerContext;
+  const command = vi.fn(async()=> 'ok');
+  await handleAction('{"pncAction":{"op":"publish"}}',ctx,defaultWorkspace,new AbortController().signal,command,vi.fn());
+  expect(command).toHaveBeenCalledWith('git',['-c','core.hooksPath='+(process.platform==='win32'?'NUL':'/dev/null'),'push','origin','HEAD']);
+});
+
+it('uses the latest room budgets before a running worker continues and rejects invalid limits',async()=>{
+  const s = await setup({production:true,config:{...project(),workerTurnBudget:0,workerRepeatLimit:0}});
+  const room = s.rooms.create({name:'budget',provider:'codex'});
+  const suffix = '?roomId='+room.id;
+  const path = '/settings/runtime'+suffix;
+  await s.ok('PUT',path,{worktreeIsolationEnabled:false});
+  for (const value of [-1,1.5,Number.MAX_SAFE_INTEGER+1,'10']) {
+    for (const name of ['workerTurnBudget','workerInputTokenBudget','workerRepeatLimit'])
+      expect((await s.call('PUT',path,{[name]:value})).statusCode).toBe(400);
+  }
+  const job = await s.ok<{id:string}>('POST','/tasks'+suffix,{title:'budget turns',description:'hot update'});
+  const limits = {workerTurnBudget:1,workerInputTokenBudget:512,workerRepeatLimit:1};
+  expect(await s.ok('PUT',path,limits)).toMatchObject(limits);
+  expect(await s.ok('GET','/settings/runtime')).toMatchObject({workerTurnBudget:0,workerInputTokenBudget:0,workerRepeatLimit:0});
+  const scope = s.rooms.scope(room.id);
+  await vi.waitFor(()=>expect(scope.store.get(job.id).status).toBe('waiting'),{timeout:15000});
+  const [approval] = scope.snapshot.read().pendingApprovals;
+  expect(approval.summary).toMatch(/1 轮 CLI.*1024 Token.*连续 1 次/);
+  await s.ok('PUT',path,{workerTurnBudget:0,workerInputTokenBudget:0,workerRepeatLimit:0});
+  await s.ok('POST','/approvals/'+approval.id+'/decision'+suffix,{decision:'approved',idempotencyKey:'hot'});
+  expect(await scope.tools.call('wait_for_tasks',{taskIds:[job.id]})).toMatchObject({results:[{status:'completed'}]});
 });
 
 it.each([

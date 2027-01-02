@@ -75,7 +75,8 @@ function makeSnapshot(now: number): SystemSnapshot {
       nextSteps: [['复核并发分配', '整理验收结果'], ['检查断线时的工作台', '记录测试结论'], ['检查配置输出', '提交交接记录']][i],
       updatedAt: now - 18_000 * (i + 1),
     }])),
-    runtimeSettings: { maxConcurrency: 4, defaultWorkspace: workspace, defaultWorkerModel: 'gpt-6.2-sol',
+    runtimeSettings: { workerTurnBudget: 0, workerInputTokenBudget: 0, workerRepeatLimit: 3,
+      maxConcurrency: 4, defaultWorkspace: workspace, defaultWorkerModel: 'gpt-6.2-sol',
       defaultWorkerReasoningEffort: 'high', worktreeIsolationEnabled: true, serverVersion: '0.1.0', updatedAt: now },
     providerQuotas: {
       gemini: {

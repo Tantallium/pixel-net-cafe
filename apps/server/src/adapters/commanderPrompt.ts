@@ -16,7 +16,7 @@ const policy = {
 
 export function commanderAction(response: string, tools?: CommanderTools, signal?: AbortSignal) {
   let action;
-  try { action = JSON.parse(response); } catch { return; }
+  try { action = JSON.parse(response.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '')); } catch { return; }
   if (typeof action?.tool !== 'string' || !tools) return;
   return action.tool === 'wait_for_tasks' ? tools.call(action.tool, action.arguments, signal)
     : tools.call(action.tool, action.arguments);
@@ -26,8 +26,8 @@ export function commanderPrompt(events: EventEngine, store: TaskStore, snapshot:
   instruction: string, netCafeCommandId?: string) {
   const { sqlite } = events.db;
   const { id, commanderSessionId } = events.room;
-  const goalId = sqlite.prepare('select id from commander_goals where room_id=? order by rowid desc limit 1')
-    .pluck().get(id) ?? null;
+  const goal = store.latestGoal();
+  const goalId = goal?.archivedAt == null ? goal?.id ?? null : null;
   const workers = sqlite.prepare(`select worker_id as id, id as currentTaskId, status, substr(title,1,120) as title
     from tasks where room_id=? and status in ('queued','starting','running','waiting')
     order by (status='waiting') desc, (status='queued'), priority desc, created_at limit 17`).all(id);
@@ -37,7 +37,7 @@ export function commanderPrompt(events: EventEngine, store: TaskStore, snapshot:
     where room_id=? and session_id=? and type='status_change' and source='backend'
     and json_extract(payload,'$.action')='worker_results_received' order by sequence desc limit 1`)
     .pluck().get(id, commanderSessionId) as number | undefined;
-  const rows = sqlite.prepare(`select e.sequence, e.payload from events e join tasks t
+  const rows = goal?.archivedAt != null ? [] : sqlite.prepare(`select e.sequence, e.payload from events e join tasks t
     on t.id=json_extract(e.payload,'$.taskId') and t.room_id=e.room_id
     where e.room_id=? and e.session_id=? and e.sequence>? and e.source='backend' and e.type='message'
     and json_extract(e.payload,'$.role')='worker_result' and t.goal_id is ?

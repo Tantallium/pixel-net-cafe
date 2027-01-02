@@ -61,8 +61,12 @@ export async function serveStdio() {
   const defaultRoom = RoomIdSchema.optional().parse(values['room-id'] ?? process.env.PIXEL_NET_CAFE_ROOM_ID);
   const bridge: Bridge = async (name, args, signal) => {
     const { roomId, ...toolArgs } = args ?? {};
-    const port = process.env.PIXEL_NET_CAFE_PORT ? config.port : launcherPort();
-    const url = 'http://127.0.0.1:' + port + '/api/mcp/tools';
+    const explicit = process.env.PIXEL_NET_CAFE_URL;
+    const base = process.env.PIXEL_NET_CAFE_PORT ? new URL('http://127.0.0.1:' + config.port)
+      : new URL(explicit || 'http://127.0.0.1:' + launcherPort());
+    if (!['http:', 'https:'].includes(base.protocol) || !['localhost','127.0.0.1','[::1]'].includes(base.hostname)
+      || base.username || base.password) throw new Error('PIXEL_NET_CAFE_URL 仅允许本机 HTTP(S) 地址');
+    const url = base.origin + '/api/mcp/tools';
     const target = new URL(name ? url + '/' + encodeURIComponent(name) : url);
     const room = RoomIdSchema.optional().parse(roomId) ?? defaultRoom;
     if (name && room) target.searchParams.set('roomId', room);

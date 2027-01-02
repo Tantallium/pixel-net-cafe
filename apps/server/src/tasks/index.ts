@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { filePath, workspace } from '../security/policy.js';
 import { WorktreeManager } from '../worktree/index.js';
-import { agents, and, commanderGoals, desc, eq, inArray, progressReports, sessions, sql, tasks, type DispatchOptions } from '@pixel-net-cafe/database';
+import { agents, and, desc, eq, inArray, progressReports, sessions, sql, tasks, type DispatchOptions } from '@pixel-net-cafe/database';
 import {
   CreateTaskRequestSchema, ExternalRunEventsRequestSchema, ExternalRunFinishRequestSchema,
   ExternalRunStartRequestSchema, ProgressReportSchema,
@@ -110,7 +110,9 @@ export class TaskManager {
     const fingerprint = dispatchKey && createHash('sha256').update(JSON.stringify({...input,idempotencyKey:undefined})).digest('hex');
     if (dispatchKey) {
       const existing = this.store.db.sqlite.prepare(`select id, json_extract(request,'$.dispatchFingerprint') fingerprint
-        from tasks where room_id=? and json_extract(request,'$.dispatchKey')=? limit 1`)
+        from tasks where room_id=? and json_extract(request,'$.dispatchKey')=?
+          and not (status='failed' and started_at is null and coalesce(error_message,'') glob 'RUNTIME_UNAVAILABLE:*')
+        limit 1`)
         .get(this.store.roomId,dispatchKey) as {id:string;fingerprint:string} | undefined;
       if (existing) {
         if (existing.fingerprint !== fingerprint) throw new ApiError(409,'CONFLICT','派单幂等键已用于其他任务内容');
@@ -129,17 +131,23 @@ export class TaskManager {
       throw new ApiError(409, 'CONFLICT', '任务需要 Codex Worker');
     if (input.parentTaskId != null) this.store.get(input.parentTaskId);
     const workspacePath = this.store.executionWorkspace(input.workspacePath ?? session?.workspacePath);
+    // Keep the failure receipt without reserving a key for a dispatch that never started.
+    let unavailableError: { cause: unknown } | undefined;
+    try {
+      if (!this.runner) throw unavailable('Codex');
+      this.runner.checkAvailable?.();
+    } catch (cause) { unavailableError = { cause }; }
     const request: StoredDispatchOptions = { workerId, sessionId: session?.id ?? null, workspacePath, mode: input.mode,
-      ...(dispatchKey && fingerprint && { dispatchKey, dispatchFingerprint:fingerprint }),
+      ...(!unavailableError && dispatchKey && fingerprint && { dispatchKey, dispatchFingerprint:fingerprint }),
       ...(retry && { retryRootId: retry.rootId }),
       requestedModel: input.requestedModel ?? defaults.defaultWorkerModel,
       requestedReasoningEffort: input.requestedReasoningEffort ?? defaults.defaultWorkerReasoningEffort };
     const id = randomUUID();
     this.events.atomic(() => {
       if (session?.externalSessionId) this.checkThread?.(session.externalSessionId);
-      const goalId = retry ? retry.goalId : input.parentTaskId
-        ? this.orm.select({ id: tasks.goalId }).from(tasks).where(eq(tasks.id, input.parentTaskId)).get()?.id
-        : this.orm.select({ id: commanderGoals.id }).from(commanderGoals).where(eq(commanderGoals.roomId, this.store.roomId)).orderBy(desc(sql`rowid`)).get()?.id;
+      const inherited = retry ? retry.goalId : input.parentTaskId
+        ? this.orm.select({ id: tasks.goalId }).from(tasks).where(eq(tasks.id, input.parentTaskId)).get()?.id : undefined;
+      const goalId = this.snapshot.taskGoal(input.title, inherited);
       this.orm.insert(tasks).values({ id, goalId, parentTaskId: input.parentTaskId, roomId: this.store.roomId, commanderId: this.events.room.commanderId, title: input.title,
         description: input.description, priority: input.priority, status: 'queued', createdAt: Date.now(), request }).run();
       this.status(id);
@@ -147,10 +155,8 @@ export class TaskManager {
       this.reportGoal();
       this.agents.holdCommander('task:' + id, 'backend');
     });
-    try {
-      if (!this.runner) throw unavailable('Codex');
-      this.runner.checkAvailable?.();
-    } catch (err) {
+    if (unavailableError) {
+      const err = unavailableError.cause;
       this.finish(id, { status: 'failed', message: 'RUNTIME_UNAVAILABLE: ' + String(err) });
       if (err instanceof ApiError) throw new ApiError(err.status, err.code, err.message, { taskId: id });
       throw err;
@@ -241,6 +247,7 @@ export class TaskManager {
     const live = () => !this.closing && this.agents.get(agentId).currentTaskId === id;
     const context: WorkerContext = {
       meter: this.store.meter,
+      budgets: () => this.store.settings(),
       task: this.store.get(id), agent: this.agents.get(agentId), session: this.store.session(sessionId), options,
       event: (type, payload, rawPayload, eventId) => {
         if (live()) this.events.append({ ...scope, source: 'codex', type, payload, rawPayload, id: eventId });
@@ -443,10 +450,8 @@ export class TaskManager {
     const id = randomUUID();
     return this.events.atomic(() => {
       if (input.runKey !== undefined) {
-        const existing = this.orm.select({ taskId: tasks.id, sessionId: tasks.sessionId, agentId: tasks.workerId,
-          seatId: sql<string | null>`json_extract(${tasks.request}, '$.externalSeatId')` }).from(tasks)
-          .where(and(eq(tasks.roomId, this.store.roomId), sql`json_extract(${tasks.request}, '$.runKey') = ${input.runKey}`)).get();
-        if (existing?.agentId && existing.sessionId) return { ...existing, agentId: existing.agentId, sessionId: existing.sessionId };
+        const existing = this.store.externalReceipt(input.runKey);
+        if (existing) return existing;
       }
       if (input.externalSessionId) this.checkThread?.(input.externalSessionId, undefined, input.source !== 'codex-watch');
       const changedGoal = input.commanderGoal && this.snapshot.goalSummary().currentGoal !== input.commanderGoal;
@@ -473,11 +478,13 @@ export class TaskManager {
           title: input.title, workspacePath, status: 'active', createdAt: now, updatedAt: now,
         }).run();
       }
-      const goalId = this.orm.select({ id: commanderGoals.id }).from(commanderGoals).where(eq(commanderGoals.roomId, this.store.roomId)).orderBy(desc(sql`rowid`)).get()?.id;
+      const goalId = this.snapshot.taskGoal(input.title);
       const slot = this.seats.available(defaults.maxConcurrency);
+      const requestKey = input.source === 'run-codex' && !input.logicalTaskId ? input.requestKey : undefined;
       const request = { ...options, workerId: agent.id, sessionId, externalSource: input.source,
         ...(sourceKey && {sourceKey}),
-        logicalTaskId: input.logicalTaskId ?? id,
+        ...(requestKey && { requestKey }),
+        logicalTaskId: input.logicalTaskId ?? (requestKey && this.store.failedRequestTask(goalId ?? null, requestKey)) ?? id,
         ...(input.runKey !== undefined && { runKey: input.runKey, externalSeatId: slot?.id ?? null }) };
       this.orm.insert(tasks).values({
         roomId: this.store.roomId, id, goalId, parentTaskId: null, commanderId: this.events.room.commanderId, workerId: agent.id, sessionId,

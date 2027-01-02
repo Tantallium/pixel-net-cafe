@@ -138,6 +138,12 @@ export function applyDeltas(batch: Delta[], snapshotSequence: number) {
         if (event.type === 'plan_update') {
           const goal = CommanderGoalStateSchema.partial({ history: true }).safeParse(p.goal);
           if (goal.success && state.commander) state = { ...state, commander: { ...state.commander, goal: { ...goal.data, history: goal.data.history ?? state.commander.goal.history } } };
+          if (Array.isArray(p.archivedTaskIds) && typeof p.archivedAt === 'number') {
+            const archivedIds = new Set(p.archivedTaskIds);
+            const archivedAt = p.archivedAt;
+            state = { ...state, tasks: state.tasks.map(task => archivedIds.has(task.id) ? { ...task, archivedAt } : task),
+              historyRevision: initial.historyRevision + 1 };
+          }
         }
         if (event.type === 'status_change' || event.type === 'model_change' || event.type === 'approval' || event.type === 'error') {
           const agent = AgentSchema.safeParse(p.agent);

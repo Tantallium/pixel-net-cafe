@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
@@ -16,7 +16,7 @@ const toolTypes = new Set(['command_execution', 'mcp_tool_call', 'web_search', '
 const batchMs = 250;
 const requestMs = 2500;
 const drainMs = 3000;
-const startOptionalFields = ['runKey', 'logicalTaskId', 'commanderModel', 'commanderReasoningEffort'];
+const startOptionalFields = ['runKey', 'logicalTaskId', 'requestKey', 'commanderModel', 'commanderReasoningEffort'];
 const usageKeys = ['input_tokens','cached_input_tokens','output_tokens','reasoning_output_tokens','total_tokens','requests'];
 
 function reportedUsage(data) {
@@ -34,25 +34,27 @@ function warnFailure(stage, error) {
 export function launcherPort() {
   const dir = resolve(fileURLToPath(new URL('../', import.meta.url)), process.env.PIXEL_NET_CAFE_DATA_DIR || 'data');
   try {
-    const port = readFileSync(resolve(dir, 'web-backend-port.pid'), 'ascii').trim();
-    if (/^1432[0-9]$/.test(port)) {
-      const pid = readFileSync(resolve(dir, 'server.pid'), 'ascii').trim();
-      if (/^[1-9]\d*$/.test(pid)) {
-        process.kill(Number(pid), 0); // Check liveness without sending a signal.
-        return Number(port);
-      }
+    const pid = readFileSync(resolve(dir, 'server.pid'), 'ascii').trim();
+    if (!/^[1-9]\d*$/.test(pid) || Number(pid) > 0x7fffffff) return 4320;
+    process.kill(Number(pid), 0); // Check liveness without sending a signal.
+    for (const name of ['server-port.pid', 'web-backend-port.pid']) {
+      try {
+        const port = readFileSync(resolve(dir, name), 'ascii').trim();
+        if (/^\d{1,5}$/.test(port) && +port >= 1 && +port <= 65535) return +port;
+      } catch { /* Older launchers wrote only the proxy port. */ }
     }
   } catch { /* No live launcher instance. */ }
   return 4320;
 }
 
 export function createNetCafeBridge({
-  request, config, prompt, promptFile, workspace, taskDirectory, sessionId, dryRun,
+  request, requestPath, config, prompt, promptFile, workspace, taskDirectory, sessionId, dryRun, replayKey,
 } = {}) {
   if (dryRun || process.env.PIXEL_NET_CAFE_BRIDGE === '0') return noop;
   const portText = process.env.PIXEL_NET_CAFE_PORT ?? '';
-  const port = /^\d+$/.test(portText) && +portText > 0 && +portText <= 65535 ? +portText : launcherPort();
-  const installedUrl = config?.netCafeUrl ?? process.env.PIXEL_NET_CAFE_URL ?? `http://127.0.0.1:${port}`;
+  const auto = !request?.netCafeUrl && !config?.netCafeUrl && !process.env.PIXEL_NET_CAFE_URL && !portText;
+  const port = /^\d+$/.test(portText) && +portText > 0 && +portText <= 65535 ? +portText : undefined;
+  const installedUrl = config?.netCafeUrl ?? ((!port && process.env.PIXEL_NET_CAFE_URL) || 'http://127.0.0.1:' + (port ?? launcherPort()));
   let base;
   try { base = new URL(request?.netCafeUrl ?? installedUrl); } catch { /* Report invalid addresses below. */ }
   if (!base || !['http:', 'https:'].includes(base.protocol) || base.username || base.password) {
@@ -83,7 +85,13 @@ export function createNetCafeBridge({
   let taskId, starting, sending, ending, timer;
   let metadata = {};
   const queue = [];
-  const runKey = randomUUID();
+  const runKey = replayKey ?? randomUUID();
+  let reconnect;
+  let dropped = 0;
+  const requestKey = requestPath && promptFile && prompt && !request?.logicalTaskId
+    ? createHash('sha256').update(JSON.stringify([requestPath, promptFile, prompt, workspace, request?.mode,
+      request?.title, request?.goal, sessionId ?? request?.sessionId])).digest('hex')
+    : undefined;
   let batchSeq = 0;
   let supportsBatchSeq = true;
   let unconfirmedBatches = 0;
@@ -138,9 +146,10 @@ export function createNetCafeBridge({
 
   function start() {
     return starting ??= (async () => {
+      if (auto) base.port = String(launcherPort());
       const heading = typeof prompt === 'string' ? /^ {0,3}#{1,6}[ \t]+(.+)$/m.exec(prompt)?.[1] : undefined;
       const started = await postCompatible('start', {
-        runKey, logicalTaskId: request?.logicalTaskId ?? runKey,
+        runKey, ...(requestKey ? { requestKey } : { logicalTaskId: request?.logicalTaskId ?? runKey }),
         title: text(request?.title, 200) ?? text(heading, 200) ?? text(fileName(promptFile), 200) ?? 'Codex 委派',
         commanderGoal: text(request?.goal, 500) ?? text(directoryGoal(taskDirectory), 500),
         commanderModel: text(request?.commanderModel ?? config?.commanderModel ?? process.env.PIXEL_NET_CAFE_COMMANDER_MODEL, 200),
@@ -157,6 +166,15 @@ export function createNetCafeBridge({
       if (typeof started?.taskId !== 'string' || !started.taskId) throw new Error('Net Cafe did not return a task ID');
       taskId = encodeURIComponent(started.taskId);
     })().catch(error => {
+      if (replayKey) throw error;
+      if (auto && !ending && (!error.status || error.status >= 500)) {
+        reconnect = setTimeout(() => {
+          reconnect = undefined;
+          starting = undefined;
+          void flush();
+        }, 10000).unref();
+        return;
+      }
       warnFailure('start', error);
       stopEvents();
     });
@@ -172,7 +190,7 @@ export function createNetCafeBridge({
         const body = { ...metadata, ...(supportsBatchSeq && { batchSeq: ++batchSeq }), events: queue.slice(0, 20) };
         metadata = {};
         try { await postCompatible(taskId + '/events', body, ['batchSeq'], false, eventStream.signal); }
-        catch { unconfirmedBatches++; }
+        catch (error) { if (replayKey) throw error; unconfirmedBatches++; }
         queue.splice(0, body.events.length);
       }
     })().finally(() => { sending = undefined; });
@@ -184,7 +202,10 @@ export function createNetCafeBridge({
     let event;
     try { event = JSON.parse(line); } catch { return; }
     if (typeof event?.type !== 'string') return;
-    const emit = (type, payload) => queue.push({ type, payload });
+    const emit = (type, payload) => {
+      if (!taskId && queue.length >= 2000) { queue.shift(); dropped++; }
+      queue.push({ type, payload });
+    };
     const strings = values => Array.isArray(values) ? values.slice(0, 12).flatMap(value => text(value, 240) ?? []) : [];
     const { type, item } = event;
     if (type === 'thread.started') {
@@ -240,11 +261,15 @@ export function createNetCafeBridge({
         emit('error', { message: text(item.message, 2000) ?? 'Codex error' });
       }
     }
-    if (!timer && !sending && (queue.length || Object.keys(metadata).length)) timer = setTimeout(flush, batchMs).unref();
+    if (!replayKey && !timer && !sending && (queue.length || Object.keys(metadata).length)) timer = setTimeout(flush, batchMs).unref();
   }
 
   function finish({ status, error, answerFile } = {}) {
     return ending ??= (async () => {
+      if (reconnect && !taskId) {
+        clearTimeout(reconnect);
+        starting = undefined;
+      }
       await start();
       if (!taskId) return;
       const deadline = setTimeout(() => eventStream.abort(), drainMs);
@@ -264,14 +289,18 @@ export function createNetCafeBridge({
         } catch { /* The answer can be absent after a failed run. */ }
       }
       const messages = [text(error, 2000)];
+      if (dropped) messages.push(`离线期间超出缓存的活动：${dropped} 条`);
       if (unconfirmedBatches || queue.length || Object.keys(metadata).length) {
         messages.push(`活动同步缺口：${unconfirmedBatches} 批未确认，${queue.length} 条事件待发送` +
           (Object.keys(metadata).length ? '，有待发送元数据' : ''));
       }
       const message = messages.filter(Boolean).join('；') || undefined;
-      await postWithRetry(taskId + '/finish', { status, message, summary }).catch(error => warnFailure('finish', error));
+      await postWithRetry(taskId + '/finish', { status, message, summary }).catch(error => {
+        if (replayKey) throw error;
+        warnFailure('finish', error);
+      });
     })();
   }
 
-  return { start, onLine, finish };
+  return { start, onLine, finish, flush };
 }

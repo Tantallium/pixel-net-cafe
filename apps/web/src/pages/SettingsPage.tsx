@@ -1,9 +1,10 @@
 import { Activity, KeyRound, Monitor, Settings2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import type { RuntimeSettings } from '@pixel-net-cafe/shared';
+import { DEFAULT_ROOM_ID, type RuntimeSettings } from '@pixel-net-cafe/shared';
 import { accessToken, client, saveAccessToken } from '../api/client';
 import { errorText, useRequest } from '../api/useRequest';
-import { useConnectionStore, useEntityStore } from '../stores/domain';
+import { updateRoomDirectory, useConnectionStore, useEntityStore } from '../stores/domain';
+import { useRoomSelection } from '../stores/roomSelection';
 import { useUiStore, zoomLevels } from '../stores/ui';
 import { ThemePicker } from '../components/Status';
 import { QuotaSettingsSection } from '../components/QuotaStatus';
@@ -47,6 +48,19 @@ export function SettingsPage() {
       setTokenMessage(value.trim() ? '访问令牌已保存到当前标签页。' : '当前标签页的访问令牌已清除。');
     } catch { setTokenMessage('当前浏览器无法保存会话数据。'); }
   };
+  const roomId = useRoomSelection((s) => s.id);
+  const room = useEntityStore((s) => s.rooms?.find(item => item.id === roomId));
+  const [archiveSaving, setArchiveSaving] = useState(false);
+  const [archiveError, setArchiveError] = useState('');
+  const setAutoArchive = async (enabled: boolean) => {
+    setArchiveSaving(true); setArchiveError('');
+    try {
+      await client.setRoomAutoArchive(roomId, enabled);
+      const { roomsRevision, codexWatcher } = useEntityStore.getState();
+      updateRoomDirectory(await client.rooms(), codexWatcher, roomsRevision);
+    } catch (error) { setArchiveError(errorText(error)); }
+    finally { setArchiveSaving(false); }
+  };
   const available = connection === 'connected';
   return <Page title="系统设置" icon={Settings2}>
     <section className="settings-box">
@@ -72,12 +86,25 @@ export function SettingsPage() {
             {!efforts[settings.defaultWorkerReasoningEffort] && <option value={settings.defaultWorkerReasoningEffort}>{settings.defaultWorkerReasoningEffort}</option>}
             {Object.entries(efforts).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
+          <p>托管工作代理预算 · 0 关闭对应限制，下次续接前检查。批准后重新计数。</p>
+          {([
+            ['workerTurnBudget', '每阶段 CLI 轮数'],
+            ['workerInputTokenBudget', '每阶段输入 Token（含缓存）'],
+            ['workerRepeatLimit', '连续相同操作与结果次数'],
+          ] as const).map(([key, label]) => <label className="setting-row" key={key}><span>{label}</span>
+            <input type="number" name={key} min="0" max={Number.MAX_SAFE_INTEGER} step="1" required
+              value={Number.isNaN(draft[key]) ? '' : draft[key] ?? settings[key]}
+              onChange={(e) => update(key, e.target.valueAsNumber)} /></label>)}
           <label className="setting-row"><span>Git 工作树隔离</span><input type="checkbox" checked={draft.worktreeIsolationEnabled ?? settings.worktreeIsolationEnabled}
             onChange={(e) => update('worktreeIsolationEnabled', e.target.checked)} /></label>
           <div className="actions"><button className="action primary" disabled={!Object.keys(draft).length}>{saving ? '保存中…' : '保存运行设置'}</button></div>
         </fieldset>
         {message && <p role="status">{message}</p>}
       </form>}
+      {room && room.id !== DEFAULT_ROOM_ID && <label className="setting-row"><span>任务完成后自动归档 <small>{room.name}</small></span>
+        <input type="checkbox" checked={room.autoArchive ?? true} disabled={!available || archiveSaving}
+          onChange={(e) => void setAutoArchive(e.target.checked)} /></label>}
+      {archiveError && <p role="alert" className="request-error">{archiveError}</p>}
       <form className="token-form" onSubmit={(e) => { e.preventDefault(); saveToken(token); }}>
         <label htmlFor="access-token"><KeyRound size={15} /> 本地访问令牌 <small>当前标签页 · {accessToken() ? '已设置' : '未设置'}</small></label>
         <div className="actions">

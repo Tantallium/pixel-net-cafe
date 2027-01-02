@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, events, getTableColumns, gt, inArray, or, rooms, runtimeSettings, sessions, sql, tasks, type CafeDatabase, type DispatchOptions } from '@pixel-net-cafe/database';
+import { and, asc, commanderGoals, desc, eq, events, getTableColumns, gt, inArray, or, rooms, runtimeSettings, sessions, sql, tasks, type CafeDatabase, type DispatchOptions } from '@pixel-net-cafe/database';
 import { DEFAULT_ROOM_ID, type RuntimeSettings, type Task } from '@pixel-net-cafe/shared';
 import { required } from '../errors.js';
 import { workspace } from '../security/policy.js';
@@ -6,7 +6,8 @@ import type { MeterSource } from '../usage/cli.js';
 
 const { request, goalId, ...columns } = getTableColumns(tasks);
 const taskFields = { ...columns, externalSource: sql<string | null>`json_extract(${request}, '$.externalSource')`,
-  resultUnconfirmed: sql`coalesce(json_extract(${request}, '$.resultUnconfirmed'),0)`.mapWith(value => value === 1 || undefined) };
+  resultUnconfirmed: sql`coalesce(json_extract(${request}, '$.resultUnconfirmed'),0)`.mapWith(value => value === 1 || undefined),
+  archivedAt: sql<number | null>`(select g.archived_at from commander_goals g where g.id=tasks.goal_id)` };
 export type StoredDispatchOptions = DispatchOptions & { externalSource?: string; retryRootId?: string; logicalTaskId?: string;
   dispatchKey?: string; dispatchFingerprint?: string };
 export const activeStatuses: Task['status'][] = ['queued', 'starting', 'running', 'waiting'];
@@ -15,6 +16,26 @@ export class TaskStore {
   constructor(readonly db: CafeDatabase, readonly roomId: string = DEFAULT_ROOM_ID, readonly meter?: MeterSource) {}
   get(id: string): Task {
     return required(this.db.orm.select(taskFields).from(tasks).where(and(eq(tasks.roomId, this.roomId), eq(tasks.id, id))).get(), '任务');
+  }
+  externalReceipt(runKey: string) {
+    const existing = this.db.orm.select({ taskId: tasks.id, sessionId: tasks.sessionId, agentId: tasks.workerId,
+      seatId: sql<string | null>`json_extract(${tasks.request}, '$.externalSeatId')` }).from(tasks)
+      .where(and(eq(tasks.roomId, this.roomId), sql`json_extract(${tasks.request}, '$.runKey') = ${runKey}`)).get();
+    if (existing?.agentId && existing.sessionId) return { ...existing, agentId: existing.agentId, sessionId: existing.sessionId };
+  }
+  failedRequestTask(currentGoalId: string | null, requestKey: string) {
+    const previous = this.db.orm.select({ status: tasks.status, options: request }).from(tasks)
+      .where(and(eq(tasks.roomId, this.roomId), sql`${goalId} is ${currentGoalId}`,
+        sql`json_extract(${request}, '$.requestKey') = ${requestKey}`))
+      .orderBy(desc(sql`rowid`)).limit(1).get();
+    if (previous?.status === 'failed') return (previous.options as StoredDispatchOptions).logicalTaskId;
+  }
+  latestGoal() {
+    return this.db.orm.select().from(commanderGoals).where(eq(commanderGoals.roomId, this.roomId)).orderBy(desc(sql`rowid`)).get();
+  }
+  goalTasks(id: string): Task[] {
+    return this.db.orm.select(taskFields).from(tasks)
+      .where(and(eq(tasks.roomId, this.roomId), eq(goalId, id))).orderBy(desc(tasks.createdAt), desc(sql`rowid`)).all();
   }
   list(activeOnly = false, changedAfter?: number): Task[] {
     const changed = changedAfter === undefined ? undefined : this.db.orm.select({ id: events.taskId }).from(events)

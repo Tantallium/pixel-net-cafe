@@ -71,6 +71,7 @@ export const TaskSchema = z.object({
   createdAt: z.number(),
   startedAt: z.number().nullable(),
   completedAt: z.number().nullable(),
+  archivedAt: z.number().nullable().optional(),
 });
 
 export const SeatStatusSchema = z.enum(['free', 'allocated', 'active', 'releasing']);
@@ -172,7 +173,11 @@ export const CommanderGoalStateSchema = z.object({
   history: z.array(CommanderGoalHistoryEntrySchema),
 });
 
+const workerLimit = z.number().int().nonnegative().safe();
 export const RuntimeSettingsSchema = z.object({
+  workerTurnBudget: workerLimit,
+  workerInputTokenBudget: workerLimit,
+  workerRepeatLimit: workerLimit,
   maxConcurrency: z.number().int().min(1).max(32),
   defaultWorkspace: z.string(),
   defaultWorkerModel: z.string(),
@@ -215,15 +220,22 @@ const capacity = z.number().int().min(1).max(32);
 export const RoomSchema = z.object({
   id: RoomIdSchema, name: roomName, provider: AgentProviderSchema, commanderId: z.string(),
   commanderSessionId: z.string(), workspacePath: z.string(), externalThreadId: z.string().nullable(),
-  autoManaged: z.boolean(), status: z.enum(['active', 'archived']), maxConcurrency: capacity,
+  autoManaged: z.boolean(), autoArchive: z.boolean().optional(), archivedAt: z.number().nullable().optional(),
+  archiveReason: z.enum(['completed', 'manual']).nullable().optional(),
+  status: z.enum(['active', 'archived']), maxConcurrency: capacity,
   createdAt: z.number(), updatedAt: z.number(),
 });
 export const RoomSummarySchema = RoomSchema.extend({
   commanderStatus: AgentStatusSchema, avatarVariant: z.string(), modelMetadata: ModelMetadataSchema,
   currentGoal: z.string(), activeSeats: z.number().int().nonnegative(), queuedTaskCount: z.number().int().nonnegative(),
-  pendingApprovalCount: z.number().int().nonnegative(),
+  pendingApprovalCount: z.number().int().nonnegative(), archivedGoalCount: z.number().int().nonnegative().optional(),
 });
+const archivedGoal = z.object({ id: z.string().min(1).max(200), title: z.string() });
+export const ArchivedRoomSchema = RoomSchema.extend({ taskCount: z.number().int().nonnegative(), goal: archivedGoal.optional() });
+export const ArchivedRoomDetailSchema = z.object({ room: RoomSchema, reply: z.string().nullable(), tasks: TaskSchema.array(), goal: archivedGoal.optional() });
+export const ArchiveSearchSchema = z.object({ provider: AgentProviderSchema.optional(), q: z.string().trim().max(200).optional() }).strict();
 export const UpdateRoomRequestSchema = z.object({
+  autoArchive: z.boolean().optional(),
   externalThreadId: z.string().trim().min(1).max(200).regex(/^[^-]/).optional(),
   name: roomName.optional(), maxConcurrency: capacity.optional(),
   model: z.string().trim().min(1).max(200).optional(), reasoningEffort: z.string().trim().min(1).max(64).nullish(),
@@ -321,6 +333,9 @@ export const ApprovalDecisionRequestSchema = z.object({
 
 // API-07: Runtime Settings Update
 export const UpdateRuntimeSettingsRequestSchema = z.object({
+  workerTurnBudget: workerLimit.optional(),
+  workerInputTokenBudget: workerLimit.optional(),
+  workerRepeatLimit: workerLimit.optional(),
   maxConcurrency: z.number().int().min(1).max(32).optional(),
   defaultWorkspace: z.string().min(1).optional(),
   defaultWorkerModel: z.string().min(1).optional(),
@@ -377,6 +392,7 @@ export const CreateApprovalRequestSchema = z.object({
 // External Run Bridge (Antigravity / run-codex.mjs live sync)
 export const ExternalRunStartRequestSchema = z.object({
   logicalTaskId: z.string().min(1).max(200).optional(),
+  requestKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   runKey: z.string().min(1).max(200).optional(),
   title: z.string().min(1).max(200),
   description: z.string().max(20000).default(''),

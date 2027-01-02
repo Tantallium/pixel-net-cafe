@@ -4,7 +4,7 @@
   --stage:#eae3d6; --stage-hi:#f3ebdc; --stage-edge:#e4dbcb; --stage-dot:#b59c7e;
   --subtle:#f0ebe0; --scene-shade:#76513f; --on-accent:#fff;
   --rail:56px;
-  font-family:"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+  font-family:"LK Sans","Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
   color:var(--ink);
   background:var(--panel);
   font-size:14px;
@@ -12,7 +12,7 @@
   -webkit-font-smoothing:antialiased;
 }
 * { box-sizing:border-box; }
-body { margin:0; min-width:900px; }
+body { margin:0; }
 button,input,select,textarea { font:inherit; color:inherit; }
 button { cursor:pointer; background:none; border:0; padding:0; }
 button:disabled { cursor:default; opacity:.56; }
@@ -20,7 +20,7 @@ button:disabled { cursor:default; opacity:.56; }
 h1,h2,h3,p { margin:0; }
 small { font-size:12px; }
 code,kbd,time { font-variant-numeric:tabular-nums; }
-code,pre,kbd { font-family:"Cascadia Code",Consolas,monospace; }
+code,pre,kbd,time,table,.metric b,.count-badge,.usage-details dd,input[type=number] { font-family:"LK Sans Mono","Cascadia Code",Consolas,monospace; }
 .shell { height:100dvh; display:grid; grid-template-columns:var(--rail) minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) 31px; overflow:hidden; }
 .top-status { grid-column:1 / -1; z-index:5; min-width:0; }
 .topbar {
@@ -271,6 +271,19 @@ kbd { color:var(--muted); min-width:17px; border:1px solid var(--line); border-r
   .topbar { gap:8px; }
   .topbar .theme-picker button:not(:last-child) span { display:none; }
   .topbar .theme-picker button:not(:last-child) { min-width:25px; }
+}
+@media (max-width:899px) {
+  .topbar { height:auto; min-height:48px; flex-wrap:wrap; gap:6px; padding:6px 8px; }
+  .status-group { flex-wrap:wrap; }
+  .nav-rail { overflow-y:auto; }
+  .topbar .theme-picker { margin-left:auto; }
+  .metric { padding-inline:5px; }
+}
+@media (max-width:640px) {
+  .brand b { display:none; }
+  .brand { padding-right:6px; }
+  .topbar .status-group { order:1; width:100%; justify-content:space-between; }
+  .topbar .metric { gap:3px; }
 }
 @media (prefers-reduced-motion:reduce) {
   .scene-pane,.workbench,.hover-card { animation:none; transition:none; }

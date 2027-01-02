@@ -17,6 +17,7 @@ export function createRoomFromForm(data: FormData) {
   const field = (name: string) => String(data.get(name) ?? '').trim();
   const provider = field('provider') as AgentProvider;
   return client.createRoom({ name: field('name'), provider, model: field('model') || undefined,
+    autoArchive: data.has('autoArchive'),
     ...(provider === 'codex' && field('effort') ? { reasoningEffort: field('effort') } : {}),
     workspacePath: field('workspace') || undefined, maxConcurrency: Number(field('capacity')) });
 }
@@ -94,6 +95,7 @@ export function RoomBar() {
           <label>模型<input name="model" placeholder="使用默认模型" /></label>
           {provider === 'codex' && <label>推理强度<input name="effort" placeholder="使用默认强度" /></label>}
           <label>并发工位<input name="capacity" type="number" min="1" max="32" defaultValue="4" required /></label>
+          <label className="room-checkbox"><input name="autoArchive" type="checkbox" defaultChecked />任务完成后自动归档</label>
         </> : <p>归档将结束本房间的网吧任务并释放工位。外部会话继续由原启动器管理。</p>}
         {error && <p className="room-error" role="alert">{error}</p>}
         <footer><button type="button" className="action" onClick={() => dialog.current?.close()}>取消</button>

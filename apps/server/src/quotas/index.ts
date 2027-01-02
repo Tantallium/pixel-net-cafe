@@ -12,7 +12,8 @@ const notes = {
   'gemini-no-login': '未找到 Gemini Code Assist 登录或 Antigravity CLI',
   'gemini-auth': 'Gemini CLI 登录已过期或无权查询额度',
   'gemini-query': 'Gemini Code Assist 额度接口查询失败',
-  'antigravity-query': 'Antigravity CLI 未返回额度，请检查登录',
+  'antigravity-auth': '反重力登录不可用，已跳过本次额度查询',
+  'antigravity-query': '反重力额度查询失败',
   'no-windows': '额度接口未返回可用的额度窗口',
 } as const;
 

@@ -43,7 +43,7 @@ it('returns the complete file to the worker and persists only read metadata', as
     s.runner.starts[0], dirname(file), new AbortController().signal, vi.fn(), vi.fn());
   expect(result).toBe(contents);
   const event = (await s.snapshot()).latestEvent!;
-  const metadata = { name: 'read', target: file, truncated: true, length: contents.length };
+  const metadata = { name: 'read', target: file, truncated: false, length: contents.length };
   expect(event).toMatchObject({ type: 'tool_end' });
   expect(event.payload).toEqual(metadata);
   expect(event.rawPayload).toEqual(metadata);

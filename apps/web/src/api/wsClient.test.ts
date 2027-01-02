@@ -71,7 +71,8 @@ const snapshot: SystemSnapshot = {
     goal: { currentGoal: '当前目标', completedSubtasks: 0, totalSubtasks: 1, updatedAt: 0, history: [] },
   },
   agents: [], sessions: [], tasks: [], queuedTaskCount: 0, seats: [], pendingApprovals: [], progressByTaskId: {},
-  runtimeSettings: { maxConcurrency: 4, defaultWorkspace: 'c:/project', serverVersion: '0.1.0', defaultWorkerModel: 'model',
+  runtimeSettings: { workerTurnBudget: 0, workerInputTokenBudget: 0, workerRepeatLimit: 3,
+      maxConcurrency: 4, defaultWorkspace: 'c:/project', serverVersion: '0.1.0', defaultWorkerModel: 'model',
     defaultWorkerReasoningEffort: 'high', worktreeIsolationEnabled: false, updatedAt: 0 },
   providerQuotas: {
     gemini: { provider: 'gemini', status: 'unavailable', planLabel: null, primaryRemainingPercent: null,

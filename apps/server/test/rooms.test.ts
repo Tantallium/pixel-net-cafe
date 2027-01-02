@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { SQLite } from '@pixel-net-cafe/database';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -6,6 +8,26 @@ import WebSocket from 'ws';
 import { expect, it } from 'vitest';
 import type { Approval, Room, RoomSummary, SystemSnapshot, Task, WsServerFrame } from '@pixel-net-cafe/shared';
 import { setup } from './helpers.js';
+
+it('seeds existing rooms once on a partial budget migration and keeps limits isolated after restart',async()=>{
+  const dbPath = resolve(mkdtempSync(resolve(tmpdir(),'pnc-upgrade-')),'fixture.db');
+  const original = await setup({dbPath});
+  const room = original.rooms.create({provider:'codex',name:'existing'});
+  const route = '/settings/runtime?roomId='+room.id;
+  await original.ok('PUT',route,{workerRepeatLimit:1,defaultWorkerModel:'preserve'});
+  await original.close();
+  const fixture = new SQLite(dbPath);
+  try {
+    fixture.exec(`ALTER TABLE runtime_settings DROP COLUMN worker_turn_budget;
+      UPDATE rooms SET worker_settings=json_remove(worker_settings,'$.workerTurnBudget') WHERE worker_settings IS NOT NULL`);
+  } finally { fixture.close(); }
+  const upgraded = await setup({dbPath,config:{workerTurnBudget:7}});
+  await upgraded.ok('PUT','/settings/runtime',{workerTurnBudget:4});
+  await upgraded.close();
+  const reopened = await setup({dbPath,config:{workerTurnBudget:9}});
+  expect(await reopened.ok('GET',route)).toMatchObject({workerTurnBudget:7,workerRepeatLimit:1,defaultWorkerModel:'preserve'});
+  expect(await reopened.ok('GET','/settings/runtime')).toMatchObject({workerTurnBudget:4});
+});
 
 it('isolates commands, identities, goals, queue, seats, approvals and archive across providers', async () => {
   const s = await setup();
@@ -225,3 +247,90 @@ it('reserves the external thread of a queued Worker continuation until the task 
   expect((await s.call('POST','/rooms',input)).statusCode).toBe(200);
 });
 
+
+
+it('archives a finished Gemini room after its worker settles and resumes its original session', async () => {
+  const geminiEntry = fileURLToPath(new URL('./fixtures/gemini-cli.mjs', import.meta.url));
+  const s = await setup({ config: { geminiEntry } });
+  const room = await s.ok<Room>('POST', '/rooms', { provider: 'gemini', name: '夜间巡检' });
+  const base = '/rooms/' + room.id;
+  const first = await s.ok<{ sessionId: string; result: Task }>('POST', base + '/command', { instruction: 'dispatch' });
+  await expect.poll(() => s.rooms.scope(room.id).store.get(first.result.id).status).toBe('running');
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(s.rooms.get(room.id).status).toBe('active');
+  s.runner.controls.get(first.result.id)!.complete();
+  await expect.poll(() => s.rooms.scope(room.id).store.get(first.result.id).status).toBe('completed');
+  await s.rooms.archiveCompleted();
+  expect(s.rooms.get(room.id).status).toBe('active');
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(s.rooms.get(room.id)).toMatchObject({ status: 'archived', archiveReason: 'completed' });
+  expect(await s.ok('GET', '/rooms/archived?provider=gemini&q=from%20commander')).toMatchObject([{ id: room.id, taskCount: 1 }]);
+  expect(await s.ok('GET', '/rooms/archived?provider=codex')).toEqual([]);
+  expect(await s.ok('GET', base + '/archive')).toMatchObject({ room: { id: room.id }, tasks: [{ id: first.result.id, status: 'completed' }] });
+  expect(await s.ok('GET', '/sessions/' + room.commanderSessionId + '/events?roomId=' + room.id)).toMatchObject({
+    items: expect.arrayContaining([expect.objectContaining({ source: 'gemini', type: 'message' })]),
+  });
+  const next = await s.ok<{ sessionId: string }>('POST', base + '/command', { instruction: 'follow-up' });
+  expect(next.sessionId).toBe(first.sessionId);
+  expect(s.rooms.get(room.id)).toMatchObject({ status: 'active', commanderSessionId: room.commanderSessionId });
+  expect(s.rooms.scope(room.id).store.get(first.result.id).status).toBe('completed');
+  expect(s.rooms.list().map(entry => entry.id)).toEqual(['room-gemini', room.id]);
+});
+
+it('keeps the main room open and resumes extra rooms only for new work or explicit restore', async () => {
+  const s = await setup();
+  const room = await s.ok<Room>('POST', '/rooms', { provider: 'gemini', name: '并行房间' });
+  const query = '?roomId=' + room.id, base = '/rooms/' + room.id;
+  const start = (runKey: string) => s.ok<{ taskId: string }>('POST', '/external-runs/start' + query, { title: runKey, runKey });
+  const first = await start('first');
+  await s.ok('POST', '/external-runs/' + first.taskId + '/finish' + query, { status: 'completed' });
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(s.rooms.get(room.id).status).toBe('archived');
+  expect(await start('first')).toMatchObject(first);
+  expect(s.rooms.get(room.id).status).toBe('archived');
+  const next = await start('second');
+  expect(next.taskId).not.toBe(first.taskId);
+  expect(s.rooms.get(room.id).status).toBe('active');
+  await s.ok('POST', '/external-runs/' + next.taskId + '/finish' + query, { status: 'completed' });
+  await s.ok('PATCH', base, { autoArchive: false });
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(s.rooms.get(room.id).status).toBe('active');
+  await s.ok('DELETE', base);
+  expect((await s.call('POST', '/external-runs/start' + query, { title: 'third' })).statusCode).toBe(409);
+  expect(await s.ok('POST', base + '/resume', {})).toMatchObject({ id: room.id, status: 'active' });
+  expect((await s.call('DELETE', '/rooms/room-gemini')).statusCode).toBe(409);
+  expect(s.rooms.get('room-gemini')).toMatchObject({ status: 'active', autoArchive: false });
+});
+
+
+it('archives completed main-room tasks, keeps its Gemini identity and starts a fresh group for the same goal', async () => {
+  const s = await setup();
+  const start = (title: string) => s.ok<{taskId:string}>('POST', '/external-runs/start', { title, commanderGoal: '例行核对' });
+  const old = await start('已结束的核对');
+  const original = await s.snapshot();
+  const goalId = original.commander.goal.history[0].id;
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(await s.ok('GET', '/rooms/archived')).toEqual([]);
+  await s.ok('POST', '/external-runs/' + old.taskId + '/finish', { status: 'completed' });
+  await s.rooms.archiveCompleted();
+  expect(await s.ok('GET', '/rooms/archived')).toEqual([]);
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  const idle = await s.snapshot();
+  expect(idle.activeRoomId).toBe(original.activeRoomId);
+  expect(idle.commander.agent).toMatchObject({ id: original.commander.agent.id, provider: 'gemini', status: 'idle',
+    currentSessionId: original.commander.agent.currentSessionId });
+  expect(idle.commander.goal).toMatchObject({ currentGoal: '', completedSubtasks: 0, totalSubtasks: 0 });
+  expect(idle.rooms?.find(room => room.id === original.activeRoomId)).toMatchObject({ status: 'active', archivedGoalCount: 1 });
+  const detail = '/rooms/room-gemini/archive?goalId=' + goalId;
+  expect(await s.ok('GET', '/rooms/archived?q=' + encodeURIComponent('已结束的核对'))).toMatchObject([
+    { id: 'room-gemini', goal: { id: goalId, title: '例行核对' }, taskCount: 1 },
+  ]);
+  expect(await s.ok('GET', detail)).toMatchObject({ tasks: [{ id: old.taskId, status: 'completed', archivedAt: expect.any(Number) }] });
+  const next = await start('下一轮核对');
+  const active = await s.snapshot();
+  expect(active.commander.goal.history[0].id).not.toBe(goalId);
+  expect(active.commander.goal).toMatchObject({ completedSubtasks: 0, totalSubtasks: 1 });
+  expect(active.tasks.map(task => task.id)).toEqual([next.taskId]);
+  expect(await s.ok('GET', detail)).toMatchObject({ tasks: [{ id: old.taskId }] });
+  expect((await s.call('GET', '/rooms/room-gemini/archive?goalId=' + active.commander.goal.history[0].id)).statusCode).toBe(404);
+});

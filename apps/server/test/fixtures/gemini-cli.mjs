@@ -8,7 +8,8 @@ else if (instruction === 'missing') console.log(JSON.stringify({ stats:{} }));
 else {
   const resume = process.argv.indexOf('--resume');
   const session_id = resume === -1 ? randomUUID() : process.argv[resume + 1];
-  const response = instruction === 'inspect prompt' ? prompt
+  const response = instruction === 'fenced invalid tool' ? '  ```json\n{"tool":"wait_for_tasks","arguments":{}}\n```  '
+    : instruction === 'inspect prompt' ? prompt
     : instruction.startsWith('fixture status ') ? JSON.stringify({tool:'get_agent_progress',
         arguments:{taskId:workers[Number(instruction.at(-1))].currentTaskId},fixtureBytes:Buffer.byteLength(prompt)})
     : instruction === 'fixture wait all' ? JSON.stringify({tool:'wait_for_tasks',

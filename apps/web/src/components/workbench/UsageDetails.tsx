@@ -16,11 +16,13 @@ function usageSequence(latest: number, event: AgentEvent) {
   return relevant ? Math.max(latest,event.sequence) : latest;
 }
 
-export function UsageDetails({ scope, id, live }: { scope:'tasks' | 'sessions'; id:string; live:readonly AgentEvent[] }) {
+export function UsageDetails({ scope, id, roomId, live = [] }: {
+  scope:'tasks' | 'sessions'; id:string; roomId?:string; live?:readonly AgentEvent[];
+}) {
   const [open, setOpen] = useState(false);
   const demo = useConnectionStore(s => s.status === 'demo');
   const sequence = open ? live.reduce(usageSequence,0) : 0;
-  const load = useCallback(() => client.usage(scope,id), [scope,id,sequence]);
+  const load = useCallback(() => client.usage(scope,id,roomId), [scope,id,roomId,sequence]);
   const { value, error, reload } = useRequest(open ? load : null);
   if (demo) return null;
   return <details className="usage-details" onToggle={e => setOpen(e.currentTarget.open)}>

@@ -363,8 +363,16 @@ export function beginRolloutScan(budgets:ScanBudgets) {
   }
 }
 
+// Windows indexes can mix ordinary and extended drive paths for the same session.
+export function sessionPath(home: string, candidate: string) {
+  const ordinary = (value: string) => process.platform === 'win32'
+    ? value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, '') : value;
+  const base = ordinary(home);
+  return realpathWithin(join(base, 'sessions'), resolve(base, ordinary(candidate)));
+}
+
 export async function openRollout(home: string, candidate: string, expected?: string, budgets?: ScanBudgets) {
-  const path = realpathWithin(join(home, 'sessions'), resolve(home, candidate));
+  const path = sessionPath(home, candidate);
   const budget = budgets?.get(path) ?? {remaining:chunkSize};
   budgets?.set(path,budget);
   const firstOpen = !budget.opened;
@@ -795,7 +803,7 @@ export class JsonlDiscovery {
     if (full) this.nextFull = now + 45000;
     const load = async (path: string, ancestor = false) => {
       try {
-        const safe = realpathWithin(root, resolve(home, path));
+        const safe = sessionPath(home, path);
         const { mtimeMs: updated } = await stat(safe);
         if (!ancestor && updated < since && !followed.has(path) && (!pinned.has(path) || updated < now-86400000)) return;
         const { file, meta: p } = await openRollout(home, safe,undefined,budgets);

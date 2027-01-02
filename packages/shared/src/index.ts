@@ -78,6 +78,7 @@ export interface Task {
   createdAt: number;
   startedAt: number | null;
   completedAt: number | null;
+  archivedAt?: number | null;
 }
 
 export type SeatStatus = 'free' | 'allocated' | 'active' | 'releasing';
@@ -177,7 +178,13 @@ export interface CommanderGoalState {
   history: CommanderGoalHistoryEntry[];
 }
 
-export interface RuntimeSettings {
+export interface WorkerBudgets {
+  workerTurnBudget: number;
+  workerInputTokenBudget: number;
+  workerRepeatLimit: number;
+}
+
+export interface RuntimeSettings extends WorkerBudgets {
   maxConcurrency: number;
   defaultWorkspace: string;
   defaultWorkerModel: string;
@@ -226,6 +233,9 @@ export interface Room {
   workspacePath: string;
   externalThreadId: string | null;
   autoManaged: boolean;
+  autoArchive?: boolean;
+  archivedAt?: number | null;
+  archiveReason?: 'completed' | 'manual' | null;
   status: 'active' | 'archived';
   maxConcurrency: number;
   createdAt: number;
@@ -240,6 +250,7 @@ export interface RoomSummary extends Room {
   activeSeats: number;
   queuedTaskCount: number;
   pendingApprovalCount: number;
+  archivedGoalCount?: number;
 }
 
 export type CodexWatchAutoRoomPolicy = 'subagents' | 'all';

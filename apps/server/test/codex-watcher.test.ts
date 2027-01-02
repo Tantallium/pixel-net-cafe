@@ -9,7 +9,7 @@ import { copyFile, open, opendir, rm, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '@pixel-net-cafe/config';
 import { CodexAutoWatcher } from '../src/watchers/codex.js';
-import { beginRolloutScan, catalog, HeaderPending, IndexCatalog, JsonlDiscovery, newCursor, openRollout, readLines, type ScanBudgets } from '../src/watchers/source.js';
+import { beginRolloutScan, catalog, HeaderPending, IndexCatalog, JsonlDiscovery, newCursor, openRollout, sessionPath, readLines, type ScanBudgets } from '../src/watchers/source.js';
 import { SQLite } from '@pixel-net-cafe/database';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { CodexWatchAutoRoomPolicy, CodexWatcherStatus, SystemSnapshot } from '@pixel-net-cafe/shared';
@@ -1499,6 +1499,30 @@ it('archives a late child of an owned ancestor and resumes only the independent 
   } finally { db.close(); }
 });
 
+it('keeps an inactive room when its old rollout disappears', async () => {
+  const f = fixture(), {db,row} = database(f);
+  try {
+    row('old');
+    const s = await setup({config:f.config});
+    await s.watcher.scan();
+    const room = s.rooms.findExternal('old')!;
+    expect(room).toBeTruthy();
+    db.prepare("update threads set updated_at_ms=? where id='old'").run(Date.now()-120000);
+    renameSync(f.file('old'), f.file('old')+'.saved');
+    expect((await s.watcher.scan()).error).toBeNull();
+    expect(s.rooms.findExternal('old')?.id).toBe(room.id);
+    renameSync(f.file('old')+'.saved', f.file('old'));
+    expect((await s.watcher.scan()).error).toBeNull();
+  } finally { db.close(); }
+});
+
+it('accepts namespaced rollout paths only inside sessions', () => {
+  const f = fixture();
+  writeFileSync(f.file('valid'), '');
+  expect(sessionPath(f.home, toNamespacedPath(f.file('valid')))).toBe(sessionPath(f.home, f.file('valid')));
+  expect(() => sessionPath(f.home, toNamespacedPath(f.home))).toThrow(/授权范围/);
+});
+
 it('rejects an incorrect session header and paths outside sessions before creating a room', async () => {
   const f=fixture(), {db,row}=database(f);
   try {
@@ -2878,3 +2902,38 @@ it('finishes 17 MB of pending backfill across a 1 s activity window and 2 s poll
   } finally {db.close();}
 });
 
+
+
+it('archives a completed subagent room and watches the next root turn in the same room', async () => {
+  const f = fixture('subagents'), root = randomUUID(), child = randomUUID();
+  f.add(root, 'session_meta', { id: root, cwd: f.home, source: 'exec' });
+  f.add(root, 'event_msg', { type: 'task_started', turn_id: 'one' });
+  f.add(child, 'session_meta', { id: child, cwd: f.home, source: JSON.parse(sub(root)) });
+  f.add(child, 'event_msg', { type: 'task_started', turn_id: 'child-one' });
+  const dbPath = join(f.home, 'cafe-reopen.db');
+  const s = await setup({ config: f.config, dbPath });
+  await s.watcher.scan();
+  const room = s.rooms.findExternal(root)!;
+  const task = s.rooms.scope(room.id).store.list()[0];
+  f.add(root, 'event_msg', { type: 'task_complete', turn_id: 'one', last_agent_message: '第一轮收尾' });
+  await s.watcher.scan();
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(s.rooms.get(room.id).status).toBe('active');
+  f.add(child, 'event_msg', { type: 'task_complete', turn_id: 'child-one' });
+  await s.watcher.scan();
+  await s.rooms.archiveCompleted(Date.now() + 61_000);
+  expect(s.rooms.get(room.id)).toMatchObject({ status: 'archived', archiveReason: 'completed' });
+  await s.watcher.scan();
+  expect(s.rooms.get(room.id).status).toBe('archived');
+  await s.close();
+  const restarted = await setup({ config: f.config, dbPath });
+  await restarted.watcher.scan();
+  expect(restarted.rooms.get(room.id).status).toBe('archived');
+  f.add(root, 'event_msg', { type: 'task_started', turn_id: 'two' });
+  await restarted.watcher.scan();
+  expect(restarted.rooms.findExternal(root)).toMatchObject({ id: room.id, status: 'active' });
+  const scope = restarted.rooms.scope(room.id);
+  expect(scope.store.list()).toMatchObject([{ id: task.id, status: 'completed' }]);
+  expect(observedMessages(restarted, root).filter(message => message === '第一轮收尾')).toHaveLength(1);
+  expect(scope.snapshot.goal().rootTurnOutcome).toBe('running');
+});

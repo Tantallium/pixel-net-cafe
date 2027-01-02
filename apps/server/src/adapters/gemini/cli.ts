@@ -100,8 +100,8 @@ export class GeminiCliCommander implements CommanderAdapter {
         this.events.append({ source: 'gemini', type: 'message', payload: { text: reply.response, externalSessionId: external },
           ...(models && {rawPayload:{stats:{models}}}) });
       });
-      const result = await commanderAction(reply.response, tools, signal);
       acknowledge();
+      const result = await commanderAction(reply.response, tools, signal);
       return redact({ status: 'available', response: reply.response, sessionId: external ?? 'unavailable', result,
         workers: this.agents.list().filter(a => a.role === 'worker' && a.status !== 'offline') });
     } catch (err) {

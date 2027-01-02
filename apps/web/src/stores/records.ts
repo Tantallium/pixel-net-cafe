@@ -3,7 +3,7 @@ import type { Task } from '@pixel-net-cafe/shared';
 export const isTerminalTask = (task: Task) => task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled';
 
 export function preferTask(previous: Task, incoming: Task) {
-  return isTerminalTask(previous) && !isTerminalTask(incoming) ? previous : incoming;
+  return (previous.archivedAt != null && incoming.archivedAt == null) || (isTerminalTask(previous) && !isTerminalTask(incoming)) ? previous : incoming;
 }
 
 export function preferUpdated<T extends { updatedAt: number }>(previous: T, incoming: T) {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Config } from '@pixel-net-cafe/config';
-import { agents, and, eq, or, rooms, sessions, sql, runtimeSettings, type CafeDatabase } from '@pixel-net-cafe/database';
-import { roomEffortSupported, type CreateRoomRequestSchema, type UpdateRoomRequestSchema } from '@pixel-net-cafe/protocol';
+import { agents, and, commanderGoals, desc, eq, or, rooms, sessions, sql, runtimeSettings, type CafeDatabase } from '@pixel-net-cafe/database';
+import { roomEffortSupported, type ArchiveSearchSchema, type CreateRoomRequestSchema, type UpdateRoomRequestSchema } from '@pixel-net-cafe/protocol';
 import { DEFAULT_ROOM_ID, type CodexWatcherStatus, type Room, type RoomSummary, type RuntimeSettings } from '@pixel-net-cafe/shared';
 import type { z } from 'zod';
 import { CodexCliCommander, type PendingFirstCommand } from '../adapters/codex/commander.js';
@@ -24,6 +24,8 @@ import { TaskStore } from '../tasks/store.js';
 import { WorktreeManager } from '../worktree/index.js';
 import type { MeterSource } from '../usage/cli.js';
 
+const archiveDelayMs = 60_000;
+
 export class RoomManager {
   readonly pendingCommands = new Map<string, PendingFirstCommand>();
   meter?: MeterSource;
@@ -34,6 +36,8 @@ export class RoomManager {
   watcherStatus?: () => CodexWatcherStatus;
   private scopes = new Map<string, ReturnType<RoomManager['makeScope']>>();
   private closing = new Set<string>();
+  private archiveTimer?: ReturnType<typeof setInterval>;
+  private archiveSweep?: Promise<void>;
   constructor(readonly db: CafeDatabase, private config: Config, private quotas: QuotaService,
     private runner?: WorkerRunner, private adapter?: CommanderAdapter) {}
 
@@ -151,12 +155,125 @@ export class RoomManager {
   list(): RoomSummary[] {
     const rows = this.db.orm.select({
       room: rooms, commanderStatus: agents.status, avatarVariant: agents.avatarVariant, modelMetadata: agents.modelMetadata,
-      currentGoal: sql<string>`coalesce((select goal from commander_goals where room_id=${rooms.id} order by rowid desc limit 1),'')`,
+      currentGoal: sql<string>`coalesce((select case when archived_at is null then goal end from commander_goals where room_id=${rooms.id} order by rowid desc limit 1),'')`,
+      archivedGoalCount: sql<number>`(select count(*) from commander_goals where room_id=${rooms.id} and archived_at is not null)`,
       activeSeats: sql<number>`(select count(*) from seats where room_id=${rooms.id} and status<>'free')`,
       queuedTaskCount: sql<number>`(select count(*) from tasks where room_id=${rooms.id} and status='queued')`,
       pendingApprovalCount: sql<number>`(select count(*) from approvals a join tasks t on t.id=a.task_id where t.room_id=${rooms.id} and a.status='pending')`,
     }).from(rooms).innerJoin(agents, eq(rooms.commanderId, agents.id)).where(eq(rooms.status, 'active')).orderBy(rooms.createdAt, rooms.id).all();
     return rows.map(({room, ...summary}) => redact({ ...room, ...summary }) as RoomSummary);
+  }
+  archived({ provider, q }: z.infer<typeof ArchiveSearchSchema>) {
+    const term = q?.toLowerCase();
+    const extra = this.db.orm.select({
+      room: rooms,
+      taskCount: sql<number>`(select count(*) from tasks t where t.room_id=rooms.id)`,
+    }).from(rooms).where(and(eq(rooms.status, 'archived'), provider && eq(rooms.provider, provider),
+      term ? sql`(instr(lower(${rooms.name}), ${term}) > 0 or instr(lower(${rooms.workspacePath}), ${term}) > 0
+        or exists (select 1 from tasks t where t.room_id=${rooms.id} and instr(lower(t.title), ${term}) > 0))` : undefined,
+    )).orderBy(desc(sql`coalesce(${rooms.archivedAt}, ${rooms.updatedAt})`), rooms.id)
+      .all().map(({ room, taskCount }) => ({ ...room, taskCount }));
+    if (provider === 'codex') return redact(extra);
+    const main = this.get(DEFAULT_ROOM_ID);
+    const goals = this.db.sqlite.prepare(`select g.id, g.goal as title, g.archived_at as archivedAt,
+      (select count(*) from tasks t where t.room_id=g.room_id and t.goal_id=g.id) as taskCount
+      from commander_goals g where g.room_id=? and g.archived_at is not null
+      and (?='' or instr(lower(g.goal),?)>0 or instr(lower(?),?)>0 or instr(lower(?),?)>0
+        or exists (select 1 from tasks t where t.room_id=g.room_id and t.goal_id=g.id and instr(lower(t.title),?)>0))`)
+      .all(main.id, term ?? '', term, main.name, term, main.workspacePath, term, term) as
+      {id:string;title:string;archivedAt:number;taskCount:number}[];
+    return redact([...extra, ...goals.map(({ id, title, archivedAt, taskCount }) => ({ ...main, archivedAt, taskCount, goal: { id, title } }))]
+      .sort((a,b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt)));
+  }
+  history(id: string) {
+    const room = this.get(id);
+    return { events: new EventEngine(this.db, room), store: new TaskStore(this.db, id, this.meter) };
+  }
+  archiveDetail(id: string, mainGoalId?: string) {
+    const room = this.get(id);
+    if (mainGoalId) {
+      const goal = required(this.db.orm.select().from(commanderGoals).where(and(eq(commanderGoals.id, mainGoalId),
+        eq(commanderGoals.roomId, DEFAULT_ROOM_ID), eq(commanderGoals.roomId, id), sql`${commanderGoals.archivedAt} is not null`)).get(), '归档任务');
+      return redact({ room, reply: null, tasks: this.history(id).store.goalTasks(mainGoalId), goal: { id: goal.id, title: goal.goal } });
+    }
+    const reply = this.db.sqlite.prepare(`select json_extract(payload,'$.text') from events
+      where room_id=? and session_id=? and type='message' and source=?
+        and coalesce(json_extract(payload,'$.role'),'assistant')='assistant'
+        and json_type(payload,'$.text')='text' order by sequence desc limit 1`)
+      .pluck().get(id, room.commanderSessionId, room.provider) as string | undefined;
+    return redact({ room, reply: reply ?? null, tasks: this.history(id).store.list() });
+  }
+  noteCompletion(id: string, at: number | null) {
+    if (id === DEFAULT_ROOM_ID) return;
+    this.db.orm.update(rooms).set({ completionAt: at })
+      .where(and(eq(rooms.id, id), eq(rooms.status, 'active'))).run();
+  }
+  private taskOnlyCompletion(id: string, status: unknown, at: number) {
+    if (id === DEFAULT_ROOM_ID || !['completed', 'failed', 'cancelled'].includes(String(status))) return;
+    const hasCommanderWork = this.db.sqlite.prepare(`select 1 from rooms r where r.id=? and
+      (exists (select 1 from codex_watch_cursors c where c.room_id=r.id and c.thread_id=r.external_thread_id)
+      or exists (select 1 from events e where e.room_id=r.id and e.session_id=r.commander_session_id
+        and e.type='message' and json_extract(e.payload,'$.role')='owner'))`).get(id);
+    if (!hasCommanderWork) this.noteCompletion(id, status === 'completed' ? at : null);
+  }
+  startArchives() {
+    this.archiveTimer = setInterval(() => {
+      if (this.archiveSweep) return;
+      this.archiveSweep = this.archiveCompleted().catch(error => console.error('Room archive sweep failed', error))
+        .finally(() => { this.archiveSweep = undefined; });
+    }, 2000).unref();
+  }
+  private archiveMainTasks(cutoff: number) {
+    const scope = this.scope();
+    if (scope.hasCommands() || scope.store.list(true).length || scope.approvals.list(true).length) return;
+    const eligible = this.db.sqlite.prepare(`select g.id,g.completed_subtasks as plannedDone,g.total_subtasks as plannedTotal
+      from commander_goals g where g.room_id=? and g.archived_at is null and g.updated_at<=?
+      and exists (select 1 from tasks t where t.room_id=g.room_id and t.goal_id=g.id)`)
+      .all(DEFAULT_ROOM_ID, cutoff) as {id:string;plannedDone:number|null;plannedTotal:number|null}[];
+    const finished = eligible.filter(goal => {
+      const progress = scope.store.goalProgress(goal.id);
+      return progress.total > 0 && progress.completed === progress.total && progress.updatedAt <= cutoff &&
+        (goal.plannedDone ?? progress.completed) >= (goal.plannedTotal ?? progress.total);
+    });
+    if (!finished.length) return;
+    scope.events.atomic(() => {
+      const now = Date.now();
+      for (const goal of finished) this.db.orm.update(commanderGoals).set({ archivedAt: now }).where(eq(commanderGoals.id, goal.id)).run();
+      const archivedTaskIds = finished.flatMap(goal => scope.store.goalTasks(goal.id).map(task => task.id));
+      scope.events.append({ type: 'plan_update', payload: { goal: scope.snapshot.goal(), archivedTaskIds, archivedAt: now } });
+    });
+  }
+  async archiveCompleted(now = Date.now()) {
+    this.archiveMainTasks(now - archiveDelayMs);
+    const candidates = this.db.sqlite.prepare(`select id from rooms
+      where id<>? and status='active' and auto_archive=1 and completion_at<=?`)
+      .pluck().all(DEFAULT_ROOM_ID, now - archiveDelayMs) as string[];
+    for (const id of candidates) {
+      if (this.closing.has(id)) continue;
+      const scope = this.scope(id);
+      const ready = this.db.sqlite.prepare(`select 1 from rooms r where r.id=? and r.status='active' and r.auto_archive=1
+        and r.completion_at<=? and
+        not exists (select 1 from tasks t where t.room_id=r.id and
+          (t.status in ('queued','starting','running','waiting') or t.completed_at>?)) and
+        not exists (select 1 from approvals a join tasks t on t.id=a.task_id where t.room_id=r.id and a.status='pending') and
+        not exists (select 1 from codex_watch_cursors c where c.room_id=r.id and
+          (c.active=1 or (c.terminal=0 and json_extract(c.metadata,'$.staleReleased')=1)
+            or json_extract(c.metadata,'$.position.backtrack') is not null))`).get(id, now - archiveDelayMs, now - archiveDelayMs);
+      if (ready && !scope.hasCommands()) await this.archive(id, 'completed');
+    }
+  }
+  resume(id: string, fromActivity = false) {
+    const room = this.get(id);
+    if (room.status === 'active' || (fromActivity && room.archiveReason !== 'completed')) return room;
+    const resumed = this.db.sqlite.transaction(() => {
+      this.db.orm.update(rooms).set({ status: 'active', completionAt: null, archiveReason: null, archivedAt: null, updatedAt: Date.now() })
+        .where(eq(rooms.id, id)).run();
+      if (room.externalThreadId) this.claimCommanderThread(id, room.externalThreadId);
+      return this.get(id);
+    }).immediate();
+    this.notify();
+    if (!fromActivity && room.provider === 'codex') this.onWatcherReplay?.();
+    return resumed;
   }
   notify() { for (const listener of this.listeners) listener(); }
   private makeScope(room: Room) {
@@ -184,9 +301,14 @@ export class RoomManager {
         if (external) this.claimCommanderThread(room.id, external);
       }
       const done = commander.command({ ...input, workspacePath }, tools, AbortSignal.any([signal, controller.signal]))
-        .finally(() => commands.delete(controller));
-      commands.set(controller, done);
-      return done;
+        .then(result => {
+          if ((result as { status?: string } | null)?.status === 'available') this.noteCompletion(room.id, Date.now());
+          return result;
+        });
+      if (!commands.size) this.noteCompletion(room.id, null);
+      const tracked = done.finally(() => commands.delete(controller));
+      commands.set(controller, tracked);
+      return tracked;
     };
     const stopCommands = async () => {
       tools.close();
@@ -194,9 +316,13 @@ export class RoomManager {
       await Promise.allSettled(commands.values());
     };
     events.listeners.add(event => {
+      if (event.type === 'status_change' && event.taskId) {
+        const { task } = event.payload as { task?: { status: string } };
+        if (task) this.taskOnlyCompletion(room.id, task.status, event.timestamp);
+      }
       if (['seat_change','queue_change','status_change','approval','model_change','plan_update'].includes(event.type)) this.notify();
     });
-    return { events, agents, seats, store, approvals, snapshot, manager, diff, tools, command, stopCommands };
+    return { events, agents, seats, store, approvals, snapshot, manager, diff, tools, command, stopCommands, hasCommands: () => commands.size > 0 };
   }
   scope(id: string = DEFAULT_ROOM_ID) {
     if (this.closing.has(id)) throw new ApiError(409, 'CONFLICT', '房间正在关闭');
@@ -217,15 +343,17 @@ export class RoomManager {
     const room: Room = { id, name: input.name, provider: input.provider, commanderId: 'commander-' + id,
       commanderSessionId: 'session-commander-' + id, externalThreadId: input.externalThreadId ?? null,
       workspacePath: autoManaged ? input.workspacePath ?? defaults.defaultWorkspace : existingDirectory(input.workspacePath ?? defaults.defaultWorkspace),
-      autoManaged, status: 'active', maxConcurrency: input.maxConcurrency ?? defaults.maxConcurrency, createdAt: now, updatedAt: now };
-    const { defaultWorkerModel, defaultWorkerReasoningEffort, worktreeIsolationEnabled } = defaults;
+      autoManaged, autoArchive: input.autoArchive ?? true, status: 'active', maxConcurrency: input.maxConcurrency ?? defaults.maxConcurrency, createdAt: now, updatedAt: now };
+    const { defaultWorkerModel, defaultWorkerReasoningEffort, worktreeIsolationEnabled,
+      workerTurnBudget, workerInputTokenBudget, workerRepeatLimit } = defaults;
     const scope = this.makeScope(room);
     scope.events.atomic(() => {
       const codex = room.provider === 'codex';
       scope.agents.initialize({ defaultCommanderModel: input.model ?? (codex ? defaults.defaultWorkerModel : this.config.defaultCommanderModel),
         defaultCommanderReasoningEffort: codex ? input.reasoningEffort ?? defaults.defaultWorkerReasoningEffort : null });
       this.db.orm.insert(rooms).values({ ...room, externalThreadId: null, model: input.model, reasoningEffort: input.reasoningEffort,
-        workerSettings: { defaultWorkerModel, defaultWorkerReasoningEffort, worktreeIsolationEnabled } }).run();
+        workerSettings: { defaultWorkerModel, defaultWorkerReasoningEffort, worktreeIsolationEnabled,
+          workerTurnBudget, workerInputTokenBudget, workerRepeatLimit } }).run();
       if (room.externalThreadId) this.claimCommanderThread(room.id, room.externalThreadId);
       this.db.orm.update(sessions).set({ workspacePath: room.workspacePath })
         .where(eq(sessions.id, room.commanderSessionId)).run();
@@ -240,12 +368,12 @@ export class RoomManager {
   }
   update(id: string, input: z.infer<typeof UpdateRoomRequestSchema> & { workspacePath?: string }) {
     const scope = this.scope(id);
-    const { model, reasoningEffort, externalThreadId, ...changes } = input;
+    const { model, reasoningEffort, externalThreadId, autoArchive, ...changes } = input;
     if (!roomEffortSupported(scope.events.room.provider, reasoningEffort))
       throw new ApiError(400, 'VALIDATION_ERROR', 'Gemini CLI 不支持配置推理强度');
     const room = scope.events.atomic(() => {
       if (externalThreadId) this.claimCommanderThread(id, externalThreadId);
-      const updated = this.db.orm.update(rooms).set({ ...changes, model, reasoningEffort, updatedAt: Date.now() }).where(eq(rooms.id, id)).returning().get();
+      const updated = this.db.orm.update(rooms).set({ ...changes, model, reasoningEffort, autoArchive: id === DEFAULT_ROOM_ID ? false : autoArchive, updatedAt: Date.now() }).where(eq(rooms.id, id)).returning().get();
       if (changes.workspacePath) this.db.orm.update(sessions).set({ workspacePath: changes.workspacePath, updatedAt: Date.now() })
         .where(eq(sessions.id, updated.commanderSessionId)).run();
       if (reasoningEffort === null) {
@@ -263,8 +391,7 @@ export class RoomManager {
     scope.events.afterCommit(() => scope.manager.drain());
     return room;
   }
-  updateRuntime(id: string, input: Partial<Pick<RuntimeSettings,'maxConcurrency' | 'defaultWorkspace' | 'defaultWorkerModel'
-    | 'defaultWorkerReasoningEffort' | 'worktreeIsolationEnabled'>>) {
+  updateRuntime(id: string, input: Partial<Omit<RuntimeSettings, 'updatedAt' | 'serverVersion'>>) {
     const scope = this.scope(id);
     const { maxConcurrency, defaultWorkspace, ...worker } = input;
     const workspacePath = defaultWorkspace === undefined ? undefined : existingDirectory(defaultWorkspace);
@@ -282,7 +409,7 @@ export class RoomManager {
       return scope.store.settings();
     });
   }
-  async archive(id: string) {
+  async archive(id: string, reason: 'completed' | 'manual' = 'manual') {
     if (id === DEFAULT_ROOM_ID) throw new ApiError(409, 'CONFLICT', '默认房间必须保留');
     const room = this.get(id);
     if (room.status === 'archived') return room;
@@ -291,7 +418,9 @@ export class RoomManager {
     try {
       await scope.stopCommands();
       await scope.manager.archive();
-      const updated = this.db.orm.update(rooms).set({ status: 'archived', updatedAt: Date.now() }).where(eq(rooms.id, id)).returning().get();
+      const now = Date.now();
+      const updated = this.db.orm.update(rooms).set({ status: 'archived', archiveReason: reason, archivedAt: now, updatedAt: now })
+        .where(eq(rooms.id, id)).returning().get();
       this.scopes.delete(id);
       this.onArchived?.(id);
       this.notify();
@@ -302,6 +431,8 @@ export class RoomManager {
     for (const scope of this.scopes.values()) scope.tools.close();
   }
   async close() {
+    clearInterval(this.archiveTimer);
+    await this.archiveSweep;
     await Promise.all([...this.scopes.values()].map(async scope => { await scope.stopCommands(); await scope.manager.close(); }));
     this.scopes.clear();
   }

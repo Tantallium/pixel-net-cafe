@@ -7,7 +7,38 @@ import { commanderPrompt } from '../src/adapters/commanderPrompt.js';
 import { GeminiCliCommander } from '../src/adapters/gemini/cli.js';
 import { CodexCliCommander } from '../src/adapters/codex/commander.js';
 import { definitions } from '../src/mcp/tools.js';
-import { setup } from './helpers.js';
+import { unavailable } from '../src/errors.js';
+import { setup, TestWorkerRunner } from './helpers.js';
+
+it('allows the dispatch preflight and rejects duplicate or invalid headers before creating a task',async()=>{
+  const s = await setup();
+  const preflight = await s.call('OPTIONS','/tasks',undefined,{origin:'http://localhost:5173',
+    'access-control-request-method':'POST','access-control-request-headers':'Idempotency-Key'});
+  expect(preflight.statusCode).toBe(204);
+  expect(preflight.headers['access-control-allow-headers']).toContain('Idempotency-Key');
+  for (const key of [['a','b'],'a, b','  ','x'.repeat(129)]) {
+    const res = await s.app.inject({method:'POST',url:'/api/tasks',headers:{host:s.host,'idempotency-key':key},
+      payload:{title:'title',description:'job'}});
+    expect(res.statusCode).toBe(400);
+    expect(res.json().code).toBe('VALIDATION_ERROR');
+  }
+  expect(s.manager.store.list()).toEqual([]);
+});
+
+it('keeps an unavailable audit task and permits a fresh dispatch with the same key',async()=>{
+  const worker = Object.assign(new TestWorkerRunner(),{ checkAvailable:vi.fn().mockImplementationOnce(()=>{ throw unavailable('fixture'); }) });
+  const s = await setup({worker});
+  const body = {title:'retry',description:'work',idempotencyKey:'recover'};
+  const failure = await s.call('POST','/tasks',body);
+  expect(failure.statusCode).toBe(503);
+  const id = failure.json().details.taskId;
+  expect(s.manager.store.options(id).dispatchKey).toBeUndefined();
+  s.rooms.db.sqlite.prepare("update tasks set request=json_set(request,'$.dispatchKey','recover') where id=?").run(id);
+  const job = await s.create('retry',body);
+  expect(job.id).not.toBe(id);
+  expect((await s.create('retry',body)).id).toBe(job.id);
+  expect(worker.starts).toHaveLength(1);
+});
 
 const isResult = (e: AgentEvent) => e.type === 'message' && (e.payload as any)?.role === 'worker_result';
 const report = { currentGoal:'review', completed:[], inProgress:['test'], blockers:[], nextSteps:[] };
@@ -278,5 +309,11 @@ it.each(['gemini','codex'] as const)('uses a stable %s prompt and delivers compa
   expect(delivered.workers).toEqual([]);
   expect(delivered.tools).toEqual(previous.tools);
   expect(Object.keys(delivered)[0]).toBe('tools');
+  expect((await inspect()).workerResults).toEqual([]);
+  const another = await s.ok<{id:string}>('POST','/rooms/'+room.id+'/dispatch',{title:'second',description:'test'});
+  s.runner.controls.get(another.id)!.complete();
+  await scope.tools.call('wait_for_tasks',{taskIds:[another.id]});
+  const invalid = await s.call('POST',url,{instruction:'fenced invalid tool'});
+  expect(invalid.statusCode).toBeGreaterThanOrEqual(400);
   expect((await inspect()).workerResults).toEqual([]);
 }, 30_000);

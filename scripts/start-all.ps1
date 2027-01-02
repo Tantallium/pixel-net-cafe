@@ -3,7 +3,7 @@ param(
     [switch]$NoBrowser,
     [switch]$KeepAlive,
     [switch]$Restart,
-    [int]$BackendPort = 4320,
+    [ValidateRange(1,65535)][int]$BackendPort = 4320,
     [int]$FrontendPort = 5173
 )
 
@@ -23,12 +23,11 @@ $webDir = Join-Path $repo 'apps\web'
 $viteBin = Join-Path $repo 'node_modules\vite\bin\vite.js'
 $viteConfig = Join-Path $webDir 'vite.config.ts'
 
-$backendUrl = "http://127.0.0.1:$BackendPort"
-$backendHealthUrl = "$backendUrl/api/health"
 $frontendUrl = "http://127.0.0.1:$FrontendPort"
 $frontendHealthUrl = "$frontendUrl/api/health"
 
 $serverPidFile = Join-Path $dataDir 'server.pid'
+$serverPortFile = Join-Path $dataDir 'server-port.pid'
 $webPidFile = Join-Path $dataDir 'web.pid'
 $webProxyPortFile = Join-Path $dataDir 'web-backend-port.pid'
 
@@ -142,7 +141,7 @@ function Assert-PortNotExcluded {
                 $startPort = [int]$Matches[1]
                 $endPort = [int]$Matches[2]
                 if ($Port -ge $startPort -and $Port -le $endPort) {
-                    throw "${Label}端口 $Port 被 Windows 系统动态保留段 ($startPort-$endPort) 占用。请用管理员 PowerShell 执行 'net stop winnat; net start winnat' 释放，或改用其他端口（如 -BackendPort 4420）。"
+                    throw "${Label}端口 $Port 被 Windows 系统动态保留段 ($startPort-$endPort) 占用。请改用未保留的端口。"
                 }
             }
         }
@@ -192,9 +191,21 @@ function Wait-Until {
 }
 
 function Test-ProcessStale {
-    param([int]$ProcessId, [string[]]$Files)
+    param([int]$ProcessId, [string[]]$Files, [switch]$Backend)
     $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -eq $proc) { return $true }
+    if ($Backend) {
+        $dirs = @((Split-Path -Parent $serverEntry)) + @(
+            Get-ChildItem -LiteralPath (Join-Path $repo 'packages') -Directory |
+                ForEach-Object { Join-Path $_.FullName 'dist' }
+        )
+        foreach ($dir in $dirs) {
+            if (!(Test-Path -LiteralPath $dir -PathType Container)) { continue }
+            if (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.js' |
+                Where-Object { $_.LastWriteTimeUtc -gt $proc.StartTime.ToUniversalTime() } |
+                Select-Object -First 1) { return $true }
+        }
+    }
     foreach ($file in $Files) {
         if ((Test-Path -LiteralPath $file -PathType Leaf) -and
             (Get-Item -LiteralPath $file).LastWriteTime -gt $proc.StartTime) {
@@ -203,6 +214,40 @@ function Test-ProcessStale {
     }
     return $false
 }
+
+function Resolve-BackendPort {
+    $candidates = @(4320) + (14320..14329)
+    $tracked = Get-Content -LiteralPath $serverPidFile -First 1 -ErrorAction SilentlyContinue
+    if ($tracked -match '^\d+$' -and (Test-IsRepoProcess -ProcessId $tracked -Marker 'apps\server\dist\index.js' -PidFile $serverPidFile)) {
+        $saved = Get-Content -LiteralPath $serverPortFile -First 1 -ErrorAction SilentlyContinue
+        if ($saved -match '^\d{1,5}$' -and [int]$saved -gt 0 -and [int]$saved -le 65535 -and
+            (Get-ListeningProcessId -Port $saved) -eq $tracked) { return [int]$saved }
+        foreach ($port in $candidates) {
+            if ((Get-ListeningProcessId -Port $port) -eq $tracked) { return $port }
+        }
+    }
+    foreach ($port in $candidates) {
+        if ($port -eq $FrontendPort) { continue }
+        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $port)
+        try {
+            $probe.ExclusiveAddressUse = $true
+            $probe.Start()
+            return $port
+        } catch [Net.Sockets.SocketException] {
+            continue
+        } finally {
+            $probe.Stop()
+        }
+    }
+    throw '后端默认端口及备用端口均不可用，请用 -BackendPort 指定可用端口。'
+}
+
+if (-not $PSBoundParameters.ContainsKey('BackendPort')) {
+    $BackendPort = Resolve-BackendPort
+    if ($BackendPort -ne 4320) { Write-Host "[后端] 使用备用端口 $BackendPort" }
+}
+$backendUrl = "http://127.0.0.1:$BackendPort"
+$backendHealthUrl = "$backendUrl/api/health"
 
 $spawned = @()
 $backendRestarted = $false
@@ -217,13 +262,18 @@ $backendNeedsStart = $true
 if (Test-BackendReady -Url $backendHealthUrl) {
     if ($null -ne $existingBackendPid -and
         (Test-IsRepoProcess -ProcessId $existingBackendPid -Marker 'apps\server\dist\index.js' -PidFile $serverPidFile) -and
-        (Test-ProcessStale -ProcessId $existingBackendPid -Files @($serverEntry))) {
+        (Test-ProcessStale -ProcessId $existingBackendPid -Backend -Files @($serverEntry))) {
         Write-Host "[后端] 检测到新构建产物，准备重启旧后端 (PID: $existingBackendPid)..."
         Stop-ProcessSafely -ProcessId $existingBackendPid -Label '后端'
     } else {
         $pidNote = if ($null -ne $existingBackendPid) { " (PID: $existingBackendPid)" } else { '' }
         Write-Host "[后端] 已在运行：$backendUrl$pidNote"
         $backendNeedsStart = $false
+        if ($null -ne $existingBackendPid -and
+            (Test-IsRepoProcess -ProcessId $existingBackendPid -Marker 'apps\server\dist\index.js' -PidFile $serverPidFile)) {
+            Set-Content -LiteralPath $serverPortFile -Value $BackendPort -Encoding ascii
+            Set-Content -LiteralPath $serverPidFile -Value $existingBackendPid -Encoding ascii
+        }
     }
 }
 
@@ -254,8 +304,9 @@ if ($backendNeedsStart) {
         -PassThru
     $spawned += $serverProc
     $backendRestarted = $true
-    Set-Content -LiteralPath $serverPidFile -Value $serverProc.Id -Encoding ascii
     $null = Wait-Until -Check { Test-BackendReady -Url $backendHealthUrl } -Process $serverProc -Port $BackendPort -ErrLog $serverErr -TimeoutSeconds 25 -Label '后端服务' -Url $backendHealthUrl
+    Set-Content -LiteralPath $serverPortFile -Value $BackendPort -Encoding ascii
+    Set-Content -LiteralPath $serverPidFile -Value $serverProc.Id -Encoding ascii
     Write-Host "[后端] 启动成功：$backendUrl (PID: $($serverProc.Id))"
 }
 

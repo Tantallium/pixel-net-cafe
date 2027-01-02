@@ -41,13 +41,21 @@ it('migrates the occupied legacy seat, goals and event history once and enforces
     INSERT INTO commander_goals VALUES ('goal','历史目标',1,2,1);
     INSERT INTO tasks(goal_id,id,commander_id,worker_id,session_id,title,description,status,priority,created_at,request)
       VALUES ('goal','task','commander-gemini','worker','session','历史任务','','running',50,1,'{}');
+    INSERT INTO runtime_settings VALUES (1,4,'.','test','high',1,'legacy',1);
     INSERT INTO seats VALUES ('seat-0',0,'active','worker','task',1);
     INSERT INTO events(id,agent_id,session_id,task_id,source,type,timestamp,payload)
       VALUES ('event','worker','session','task','codex','message',1,'{}');`);
   legacy.close();
   for (let open = 0; open < 2; open++) {
-    const db = openDatabase(path);
+    const db = openDatabase(path, {workerTurnBudget:open ? 7 : 5,workerInputTokenBudget:1234,workerRepeatLimit:0});
     try {
+      expect(db.sqlite.prepare('select * from runtime_settings').get()).toMatchObject({
+        worker_turn_budget:5,worker_input_token_budget:1234,worker_repeat_limit:0,default_worker_model:'test'});
+      for (const [query, index] of [
+        ["select id from tasks where room_id='r' and json_extract(request,'$.dispatchKey')='k'",'room_dispatch_key'],
+        ["select id from tasks where room_id='r' and status='queued'",'room_tasks'],
+        ["select sequence from events where room_id='r' and session_id='s' and type='message' order by sequence",'room_session_type_events'],
+      ]) expect(JSON.stringify(db.sqlite.prepare('explain query plan '+query).all())).toContain(index);
       expect(db.sqlite.prepare("SELECT * FROM rooms WHERE id='room-gemini'").get()).toMatchObject({
         commander_id: 'commander-gemini', commander_session_id: 'session-commander-gemini' });
       for (const table of ['tasks','events','commander_goals','seats']) {

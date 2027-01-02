@@ -5,11 +5,12 @@ import { errorText } from '../../api/useRequest';
 import { useConnectionStore, useEntityStore } from '../../stores/domain';
 import { mergeEvents } from './events';
 
-type Scope = { taskId: string } | { sessionId: string };
+type Scope = ({ taskId: string } | { sessionId: string }) & { roomId?: string };
 
 export function useEventPages(scope: Scope, live: readonly AgentEvent[], types?: string) {
   const status = useConnectionStore((s) => s.status);
   const revision = useEntityStore((s) => s.snapshotRevision);
+  const roomId = scope.roomId;
   const id = 'taskId' in scope ? scope.taskId : scope.sessionId;
   const fetchPage = 'taskId' in scope ? client.events : client.sessionEvents;
   const [state, setState] = useState<{ history: AgentEvent[]; page?: PaginatedEventsResponse }>({ history: [] });
@@ -22,13 +23,13 @@ export function useEventPages(scope: Scope, live: readonly AgentEvent[], types?:
     let active = true;
     setLoading(true);
     setError('');
-    void fetchPage(id, { types, limit: 100 }).then((page) => {
+    void fetchPage(id, { types, limit: 100 }, roomId).then((page) => {
       if (active) setState({ page, history: page.items });
     }).catch((error: unknown) => {
       if (active) setError(errorText(error));
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [id, fetchPage, types, status, revision, attempt]);
+  }, [id, roomId, fetchPage, types, status, revision, attempt]);
 
   const loadEarlier = async (beforeUpdate?: () => void) => {
     if (loading || status === 'demo') return;
@@ -38,7 +39,7 @@ export function useEventPages(scope: Scope, live: readonly AgentEvent[], types?:
     setLoading(true);
     setError('');
     try {
-      const page = await fetchPage(id, { types, beforeSeq, limit: 100 });
+      const page = await fetchPage(id, { types, beforeSeq, limit: 100 }, roomId);
       beforeUpdate?.();
       setState((current) => current.page?.nextBeforeSeq === beforeSeq
         ? { page, history: [...page.items, ...current.history] } : current);

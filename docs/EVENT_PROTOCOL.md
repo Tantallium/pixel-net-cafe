@@ -12,7 +12,9 @@
 | API-04 | `GET /api/tasks/:taskId/events`、`GET /api/sessions/:sessionId/events` | `types=message,progress` 为逗号分隔枚举。历史页按 sequence 降序，`beforeSeq` 为排他上界。默认 100 条，每页 1–500 条。`hasMore=true` 时使用 `nextBeforeSeq` 继续。 |
 | API-05 | `GET /api/tasks/:taskId/diff/summary`、`GET /api/tasks/:taskId/diff/file?path=…` | 摘要列出相对路径、状态、增删行数、总数与比较基准。单文件返回 Unified Diff；超过 128 KiB 时返回前缀和 `truncated=true`。 |
 | API-06 | `POST /api/approvals/:id/decision` | 发送 decision、idempotencyKey，可带 note、decidedBy。key 范围为 1–128 字符，空白无效。同一审批、同一 key 返回首次落库的完整回执；已决审批的新 key 返回 409 `APPROVAL_ALREADY_DECIDED`。 |
-| API-07 | `GET /api/settings/runtime`、`PUT /api/settings/runtime` | 更新并发数（1–32）、默认工作区、模型、推理档位、Worktree 开关。并发调整立即重新调度，其他默认值在派单时保存。Worktree 开关在排队任务实际启动时生效。 |
+| API-07 | `GET /api/settings/runtime`、`PUT /api/settings/runtime` | 更新并发数（1–32）、默认工作区、模型、推理档位、Worktree 开关和工作代理预算。并发调整立即重新调度，其他默认值在派单时保存。Worktree 开关在排队任务实际启动时生效。 |
+
+API-07 支持按房间部分更新 `workerTurnBudget`、`workerInputTokenBudget` 和 `workerRepeatLimit`，分别表示阶段 CLI 轮数、阶段输入 Token（含缓存）和连续相同操作与结果的次数。参数为非负安全整数，0 关闭该项。快照和 `status_change.payload.runtimeSettings` 返回最新值，已运行的托管工作代理在下次续接前读取。
 
 ## HTTP 操作
 
@@ -87,7 +89,7 @@ Worktree 从创建时的 HEAD 分出任务分支。尚无提交的仓库使用�
 
 ### 批量等待和重试
 
-派单可选 `idempotencyKey`，去除首尾空格后为 1–128 字符。HTTP 派单也接受 `Idempotency-Key` 请求头。两处都传时必须一致。同一房间内用同一键重发相同派单返回原任务，内容冲突返回 409。新任务使用新键。外部桥仍以 `runKey` 去重。
+派单可选 `idempotencyKey`，去除首尾空格后为 1–128 字符。HTTP 派单也接受 `Idempotency-Key` 请求头。跨域预检允许此请求头。重复、空值、含逗号或超长的请求头返回 400 `VALIDATION_ERROR`。两处都传时必须一致。同一房间内用同一键重发相同派单返回原任务，内容冲突返回 409。启动前检查未通过时，503 `RUNTIME_UNAVAILABLE` 的 `details.taskId` 指向失败审计记录，原键可重试。新任务使用新键。外部桥仍以 `runKey` 去重。
 
 向 `POST /api/mcp/tools/wait_for_tasks?roomId=room-gemini` 发送同房间 1–32 个不同编号。将示例编号换为派单结果中的 `id` 或桥接返回的 `taskId`。
 
@@ -99,4 +101,4 @@ Worktree 从创建时的 HEAD 分出任务分支。尚无提交的仓库使用�
 
 回执用 `taskId`、`sessionId`、可用的 `turnId` 和事件 `sequence` 对齐。升级前结束的任务可由旧记录生成结果，此时没有回执序号。新回执是店长会话中的 `source=backend`、`type=message`、`payload.role=worker_result`，外层 taskId 为空，原任务编号在 payload 中。重放按房间和 sequence 去重。状态包括 `completed`、`failed`、`cancelled`、`unconfirmed`。原始任务表沿用原生命周期，`resultUnconfirmed=true` 时界面和回执优先显示「结果待确认」。后续监听到同一轮的真实结果时，采用序号更新的回执。
 
-stdio 优先使用 `PIXEL_NET_CAFE_PORT`，未配置时按启动器记录的存活进程和备用端口定位服务，最后回退到 4320。需要凭据时与服务使用同一令牌。
+stdio 优先使用 `PIXEL_NET_CAFE_PORT`，其次使用 `PIXEL_NET_CAFE_URL`（仅回环 HTTP(S)，拒绝内嵌凭据和重定向）。两者均未设置时校验 `server.pid` 存活，再依次读取 `server-port.pid` 和 `web-backend-port.pid` 的 1–65535 端口，最后回退到 4320。需要凭据时与服务使用同一令牌。

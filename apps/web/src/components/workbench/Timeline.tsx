@@ -7,9 +7,9 @@ import { summarize, timeFormat, types as typeLabels } from '../data';
 import { eventGroups, groupEvents, noEvents } from './events';
 import { useEventPages } from './useEventPages';
 
-export function Timeline({ scope, live = noEvents, readOnly = false, conversation = false }: {
-  scope: { taskId: string } | { sessionId: string }; live?: readonly AgentEvent[];
-  readOnly?: boolean; conversation?: boolean;
+export function Timeline({ scope, live = noEvents, readOnly = false, conversation = false, onSelectTask }: {
+  scope: Parameters<typeof useEventPages>[0]; live?: readonly AgentEvent[];
+  readOnly?: boolean; conversation?: boolean; onSelectTask?: (taskId: string) => void;
 }) {
   const [filters, setFilters] = useState<string[]>([]);
   const filter = conversation ? 'message,progress,plan_update,error' : eventGroups
@@ -21,12 +21,13 @@ export function Timeline({ scope, live = noEvents, readOnly = false, conversatio
       {eventGroups.map(({ label }) => <button key={label} className="filter-pill" aria-pressed={filters.includes(label)}
         onClick={() => setFilters((current) => current.includes(label) ? current.filter((x) => x !== label) : [...current, label])}>{label}</button>)}
     </div>}
-    <TimelineList key={filter} scope={scope} live={live} filter={filter || undefined} />
+    <TimelineList onSelectTask={onSelectTask} key={filter} scope={scope} live={live} filter={filter || undefined} />
   </section>;
 }
 
-function TimelineList({ scope, live, filter }: {
+function TimelineList({ scope, live, filter, onSelectTask = (id) => useUiStore.getState().selectTask(id, true) }: {
   scope: Parameters<typeof useEventPages>[0]; live: readonly AgentEvent[]; filter?: string;
+  onSelectTask?: (taskId: string) => void;
 }) {
   const { events, loading, error, loadEarlier, canLoad } = useEventPages(scope, live, filter);
   const rows = useMemo(() => groupEvents(events), [events]);
@@ -75,8 +76,7 @@ function TimelineList({ scope, live, filter }: {
       <time>{timeFormat.format(event.timestamp)}</time>
       <span className="event-kind" data-type={taskId ? 'receipt' : event.type}>{taskId ? '任务回执' : typeLabels[event.type]}</span>
       <span className="event-text">{summarize(event)}</span>
-      {taskId && <button type="button" className="action receipt-link" onClick={() =>
-        useUiStore.getState().selectTask(taskId,true)}>查看任务</button>}
+      {taskId && <button type="button" className="action receipt-link" onClick={() => onSelectTask(taskId)}>查看任务</button>}
     </>;
   };
   return <>

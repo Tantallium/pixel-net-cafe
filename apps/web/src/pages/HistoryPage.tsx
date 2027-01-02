@@ -8,8 +8,20 @@ import { Timeline } from '../components/workbench/Timeline';
 import { noEvents } from '../components/workbench/events';
 import { dateTime, sessionStatuses, taskLabel } from '../components/data';
 import { Page } from './Page';
+import { ArchivedRooms } from './ArchivedRooms';
 
 export function HistoryPage() {
+  const [view, setView] = useState<'sessions' | 'archives'>('sessions');
+  return <Page title="历史记录" icon={FolderClock}>
+    <div className="view-tabs history-tabs" aria-label="历史记录视图">
+      <button type="button" className="action" aria-pressed={view === 'sessions'} onClick={() => setView('sessions')}>会话记录</button>
+      <button type="button" className="action" aria-pressed={view === 'archives'} onClick={() => setView('archives')}>已归档房间</button>
+    </div>
+    {view === 'sessions' ? <SessionHistory /> : <ArchivedRooms />}
+  </Page>;
+}
+
+function SessionHistory() {
   const activeSessions = useEntityStore((s) => s.sessions);
   const activeAgents = useEntityStore((s) => s.agents);
   const sessions = useRequest(client.sessions, 'history');
@@ -29,7 +41,7 @@ export function HistoryPage() {
       [session.title, session.workspacePath, session.id, session.externalSessionId].some((value) => value?.toLowerCase().includes(term));
   }).sort((a, b) => b.updatedAt - a.updatedAt);
   const sessionTasks = selected ? tasks.filter((task) => task.sessionId === selected.id) : [];
-  return <Page title="历史记录" icon={FolderClock}>
+  return <>
     <div className="history-filters">
       <label><span><Search size={14} /> 关键词</span><input value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="会话名称、编号或工作区" /></label>
       <label>智能体<select value={who} onChange={(e) => setWho(e.target.value)}><option value="">全部智能体</option>
@@ -59,7 +71,7 @@ export function HistoryPage() {
         <SessionTimeline key={selected.id} sessionId={selected.id} />
       </section>}
     </div>
-  </Page>;
+  </>;
 }
 
 function SessionTimeline({ sessionId }: { sessionId: string }) {

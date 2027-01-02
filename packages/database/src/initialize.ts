@@ -1,3 +1,4 @@
+import type { WorkerBudgets } from '@pixel-net-cafe/shared';
 import type SQLite from 'better-sqlite3';
 
 const roomColumn = "room_id TEXT NOT NULL DEFAULT 'room-gemini'";
@@ -115,6 +116,9 @@ CREATE TABLE IF NOT EXISTS commander_goals (
 CREATE TABLE IF NOT EXISTS runtime_settings (
   singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
   max_concurrency INTEGER NOT NULL CHECK (max_concurrency BETWEEN 1 AND 32),
+  worker_turn_budget INTEGER NOT NULL DEFAULT 0,
+  worker_input_token_budget INTEGER NOT NULL DEFAULT 0,
+  worker_repeat_limit INTEGER NOT NULL DEFAULT 3,
   default_workspace TEXT NOT NULL,
   default_worker_model TEXT NOT NULL,
   default_worker_reasoning_effort TEXT NOT NULL,
@@ -126,6 +130,7 @@ CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('gemini','codex')),
   commander_id TEXT NOT NULL UNIQUE REFERENCES agents(id), commander_session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id),
   model TEXT, reasoning_effort TEXT, worker_settings TEXT, workspace_path TEXT NOT NULL, external_thread_id TEXT UNIQUE, auto_managed INTEGER NOT NULL,
+  auto_archive INTEGER NOT NULL DEFAULT 1, completion_at INTEGER, archived_at INTEGER, archive_reason TEXT,
   status TEXT NOT NULL CHECK(status IN ('active','archived')), max_concurrency INTEGER NOT NULL CHECK(max_concurrency BETWEEN 1 AND 32),
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
@@ -143,12 +148,34 @@ CREATE INDEX IF NOT EXISTS session_events ON events(session_id, sequence);
 CREATE INDEX IF NOT EXISTS task_queue ON tasks(status, priority DESC, created_at);
 `;
 
-export function initialize(db: SQLite.Database) {
+export function initialize(db: SQLite.Database, budgets?: WorkerBudgets) {
   db.exec(initializeSql);
+  const runtimeColumns = new Set((db.pragma('table_info(runtime_settings)') as { name: string }[]).map(c => c.name));
+  for (const [column, key, initial] of [
+    ['worker_turn_budget', 'workerTurnBudget', budgets?.workerTurnBudget ?? 0],
+    ['worker_input_token_budget', 'workerInputTokenBudget', budgets?.workerInputTokenBudget ?? 0],
+    ['worker_repeat_limit', 'workerRepeatLimit', budgets?.workerRepeatLimit ?? 3],
+  ] as const) {
+    if (runtimeColumns.has(column)) continue;
+    const fallback = key === 'workerRepeatLimit' ? 3 : 0;
+    db.exec('ALTER TABLE runtime_settings ADD COLUMN ' + column + ' INTEGER NOT NULL DEFAULT ' + fallback);
+    db.prepare('UPDATE runtime_settings SET ' + column + '=?').run(initial);
+    // Existing rooms, like new ones, keep independent limits when the lobby changes.
+    db.prepare(`UPDATE rooms SET worker_settings=json_insert(coalesce(worker_settings,'{}'),?,?)
+      WHERE id<>'room-gemini'`).run('$.' + key, initial);
+  }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('codex_watch_archives') WHERE name='parent_thread_id'").get())
     db.exec('ALTER TABLE codex_watch_archives ADD COLUMN parent_thread_id TEXT');
   if (!db.prepare("SELECT 1 FROM pragma_table_info('commander_goals') WHERE name='root_turn_outcome'").get())
     db.exec('ALTER TABLE commander_goals ADD COLUMN root_turn_outcome TEXT');
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('commander_goals') WHERE name='archived_at'").get())
+    db.exec('ALTER TABLE commander_goals ADD COLUMN archived_at INTEGER');
+  const roomColumns = new Set((db.pragma('table_info(rooms)') as { name: string }[]).map(column => column.name));
+  for (const [name, definition] of Object.entries({
+    auto_archive: 'INTEGER NOT NULL DEFAULT 1', completion_at: 'INTEGER', archived_at: 'INTEGER', archive_reason: 'TEXT',
+  })) {
+    if (!roomColumns.has(name)) db.exec('ALTER TABLE rooms ADD COLUMN ' + name + ' ' + definition);
+  }
   const roomInfo = (table: string) => (db.pragma('table_info(' + table + ')') as { name: string; notnull: number }[])
     .find(c => c.name === 'room_id');
   for (const table of ['agents', 'sessions', 'tasks', 'commander_goals', 'events']) {
@@ -156,6 +183,14 @@ export function initialize(db: SQLite.Database) {
     if (!column) db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + roomColumn);
     else if (!column.notnull) db.exec("UPDATE " + table + " SET room_id='room-gemini' WHERE room_id IS NULL");
   }
+  if (!roomColumns.has('completion_at')) db.exec(`UPDATE rooms AS r SET completion_at=(
+    SELECT g.updated_at FROM commander_goals g WHERE g.id=(
+      SELECT newest.id FROM commander_goals newest WHERE newest.room_id=r.id ORDER BY newest.rowid DESC LIMIT 1
+    ) AND g.root_turn_outcome='completed')
+    WHERE r.status='active' AND r.provider='codex' AND r.auto_managed=1 AND EXISTS (
+      SELECT 1 FROM codex_watch_cursors c WHERE c.room_id=r.id AND c.thread_id=r.external_thread_id
+        AND c.active=0 AND c.terminal=1 AND coalesce(json_extract(c.metadata,'$.staleReleased'),0)=0
+    )`);
   const seatRoom = roomInfo('seats');
   const uniqueSlots = db.prepare(`SELECT group_concat(i.name, ',' ORDER BY i.seqno) AS columns FROM pragma_index_list('seats') idx
     JOIN pragma_index_info(idx.name) i WHERE idx.[unique] = 1 GROUP BY idx.name`).all() as { columns: string }[];
@@ -168,6 +203,8 @@ export function initialize(db: SQLite.Database) {
   }
   db.exec(`CREATE INDEX IF NOT EXISTS room_events ON events(room_id,sequence);
     CREATE INDEX IF NOT EXISTS room_tasks ON tasks(room_id,status);
+    CREATE INDEX IF NOT EXISTS room_dispatch_key ON tasks(room_id,json_extract(request,'$.dispatchKey'));
+    CREATE INDEX IF NOT EXISTS room_session_type_events ON events(room_id,session_id,type,sequence);
     CREATE INDEX IF NOT EXISTS room_goals ON commander_goals(room_id,updated_at);
     CREATE INDEX IF NOT EXISTS external_sessions ON sessions(external_session_id);`);
   const now = Date.now();
@@ -183,4 +220,5 @@ export function initialize(db: SQLite.Database) {
     auto_managed,status,max_concurrency,created_at,updated_at) VALUES ('room-gemini','Gemini 主店','gemini','commander-gemini','session-commander-gemini',
     coalesce((SELECT default_workspace FROM runtime_settings),'.'),NULL,0,'active',
     coalesce((SELECT max_concurrency FROM runtime_settings),4),?,?) ON CONFLICT(id) DO NOTHING`).run(now,now);
+  db.exec("UPDATE rooms SET auto_archive=0 WHERE id='room-gemini' AND auto_archive=1");
 }

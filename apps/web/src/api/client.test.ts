@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { useRoomSelection } from '../stores/roomSelection';
 import { client } from './client';
+import { dispatchFromForm } from '../components/TaskControls';
 import { createRoomFromForm } from '../components/RoomBar';
 
 afterEach(() => { vi.unstubAllGlobals(); useRoomSelection.setState(useRoomSelection.getInitialState()); });
@@ -19,7 +20,7 @@ it.each(['codex', 'gemini'] as const)('开房表单按 %s 提供方提交推理�
   await createRoomFromForm(data);
   const [path, options] = post.mock.calls[0];
   expect([path, options.method]).toEqual(['/api/rooms', 'POST']);
-  expect(JSON.parse(String(options.body))).toEqual({ name: '夜班', provider, maxConcurrency: 2,
+  expect(JSON.parse(String(options.body))).toEqual({ name: '夜班', provider, maxConcurrency: 2, autoArchive: false,
     ...(provider === 'codex' ? { reasoningEffort: 'high' } : {}) });
 });
 
@@ -30,6 +31,59 @@ it('routes task history and a dispatched command to the selected room', async ()
   await client.tasks();
   await client.command('进度');
   expect(request.mock.calls.map(c=>c[0])).toEqual(['/api/tasks?roomId=room-gpt','/api/commander/command?roomId=room-gpt']);
+});
+
+it.each([400, 503])('网络中断重用派单键，明确收到 %i 后重新生成', async status => {
+  const keys: (string|null)[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (_path: string, options: RequestInit) => {
+    keys.push((options.headers as Headers).get('Idempotency-Key'));
+    if (keys.length === 1) throw new TypeError('offline');
+    return Response.json({}, { status });
+  }));
+  const attempt = {current:null};
+  for (let i=0; i<3; i++) await expect(dispatchFromForm(attempt, 'room-gemini',
+    { title:'重试', description:'检查' }, false)).rejects.toThrow();
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[0]);
+});
+
+it('按当前房间提交工作代理预算，允许关闭，并在发出请求前拒绝负数', async () => {
+  useRoomSelection.setState({id:'budget-room',revision:1});
+  const limits = {workerTurnBudget:0,workerInputTokenBudget:4096,workerRepeatLimit:3};
+  const request = vi.fn(async (_path:string,_options:RequestInit) => Response.json({...limits,maxConcurrency:4,
+    defaultWorkerModel:'model',defaultWorkerReasoningEffort:'high',worktreeIsolationEnabled:true,
+    defaultWorkspace:'.',serverVersion:'1',updatedAt:1}));
+  vi.stubGlobal('fetch',request);
+  expect(await client.updateRuntime(limits)).toMatchObject(limits);
+  expect(() => client.updateRuntime({workerTurnBudget:-1})).toThrow();
+  expect(request).toHaveBeenCalledTimes(1);
+  const [[path, init]] = request.mock.calls;
+  expect([path,init.method,JSON.parse(String(init.body))]).toEqual(['/api/settings/runtime?roomId=budget-room','PUT',limits]);
+});
+
+it('归档回放内任务和店长时间线都使用归档房间', async () => {
+  useRoomSelection.setState({id:'active',revision:1});
+  const request = vi.fn(async (_path:string) => Response.json({items:[],hasMore:false,nextBeforeSeq:null}));
+  vi.stubGlobal('fetch',request);
+  await client.sessionEvents('boss',{},'archived');
+  await client.events('worker',{},'archived');
+  expect(request.mock.calls.map(([url])=>url)).toEqual([
+    '/api/sessions/boss/events?limit=100&roomId=archived','/api/tasks/worker/events?limit=100&roomId=archived']);
+});
+
+it('归档回放按原房间读取店长与工位用量，普通工作台沿用当前房间', async () => {
+  useRoomSelection.setState({id:'active-room',revision:1});
+  const report = {status:'complete',requests:2,inputTokens:26172,cachedInputTokens:24145,uncachedInputTokens:2027,
+    outputTokens:62,reasoningOutputTokens:0,cacheHitRate:24145/26172};
+  const request = vi.fn(async (_path:string) => Response.json(report));
+  vi.stubGlobal('fetch',request);
+  expect(await client.usage('tasks','live')).toEqual(report);
+  await client.usage('sessions','boss','archived');
+  await client.usage('tasks','worker','archived');
+  await client.usage('tasks','old','room-gemini');
+  expect(request.mock.calls.map(([path])=>path)).toEqual(['/api/tasks/live/usage?roomId=active-room',
+    '/api/sessions/boss/usage?roomId=archived','/api/tasks/worker/usage?roomId=archived','/api/tasks/old/usage']);
 });
 
 it('切换自动开房策略使用全局 PATCH 并校验返回的策略', async () => {

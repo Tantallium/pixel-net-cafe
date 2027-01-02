@@ -63,7 +63,8 @@ export function turnArgs(c: Config, cwd: string, model: string, effort: string, 
   return ['-C',cwd,'-m',model,'-a','never',...permissions,
     '-c','forced_login_method="chatgpt"','-c','model_reasoning_effort=' + JSON.stringify(effort),
     '-c','web_search="disabled"', '--disable','plugins','--disable','shell_tool','--disable','multi_agent',
-    '-c','mcp_servers={}', ...(c.preferMxc ? ['-c','features.prefer_mxc=true'] : []),
+    '-c','mcp_servers={}', ...(c.preferMxc ? ['-c','features.prefer_mxc=true']
+      : process.platform === 'win32' ? ['-c','windows.sandbox="elevated"'] : []),
     'exec', ...(external ? ['resume'] : []), '--ignore-user-config','--ignore-rules','--skip-git-repo-check','--json', ...(external ? [external] : []), '-'];
 }
 

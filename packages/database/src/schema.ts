@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { check, index, integer, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
-import type { Agent, AgentEvent, Approval, CommanderGoalState, ModelMetadata, Room, RuntimeSettings, Seat, Session, Task } from '@pixel-net-cafe/shared';
+import type { Agent, AgentEvent, Approval, CommanderGoalState, ModelMetadata, Room, RuntimeSettings, WorkerBudgets, Seat, Session, Task } from '@pixel-net-cafe/shared';
 
 export interface DispatchOptions {
   workerId: string | null;
@@ -23,9 +23,13 @@ export const rooms = sqliteTable('rooms', {
   model: text('model'),
   reasoningEffort: text('reasoning_effort'),
   workerSettings: text('worker_settings', { mode: 'json' }).$type<Pick<RuntimeSettings,
-    'defaultWorkerModel' | 'defaultWorkerReasoningEffort' | 'worktreeIsolationEnabled'> & { defaultWorkspace?: string }>(),
+    'defaultWorkerModel' | 'defaultWorkerReasoningEffort' | 'worktreeIsolationEnabled'> & Partial<WorkerBudgets> & { defaultWorkspace?: string }>(),
   externalThreadId: text('external_thread_id').unique(),
   autoManaged: integer('auto_managed', { mode: 'boolean' }).notNull(),
+  autoArchive: integer('auto_archive', { mode: 'boolean' }).notNull().default(true),
+  completionAt: integer('completion_at'),
+  archivedAt: integer('archived_at'),
+  archiveReason: text('archive_reason').$type<NonNullable<Room['archiveReason']>>(),
   status: text('status').$type<Room['status']>().notNull(),
   maxConcurrency: integer('max_concurrency').notNull(),
   createdAt: integer('created_at').notNull(),
@@ -80,7 +84,9 @@ export const tasks = sqliteTable('tasks', {
   startedAt: integer('started_at'),
   completedAt: integer('completed_at'),
   request: text('request', { mode: 'json' }).$type<DispatchOptions>().notNull(),
-}, t => [index('task_queue').on(t.status, t.priority, t.createdAt)]);
+}, t => [index('task_queue').on(t.status, t.priority, t.createdAt),
+  index('room_tasks').on(t.roomId, t.status),
+  index('room_dispatch_key').on(t.roomId, sql`json_extract(${t.request},'$.dispatchKey')`)]);
 
 export const seats = sqliteTable('seats', {
   roomId: roomColumn(),
@@ -110,7 +116,8 @@ export const events = sqliteTable('events', {
   timestamp: integer('timestamp').notNull(),
   payload: text('payload', { mode: 'json' }).$type<unknown>().notNull(),
   rawPayload: text('raw_payload', { mode: 'json' }).$type<unknown>(),
-}, t => [index('task_events').on(t.taskId, t.sequence), index('session_events').on(t.sessionId, t.sequence)]);
+}, t => [index('task_events').on(t.taskId, t.sequence), index('session_events').on(t.sessionId, t.sequence),
+  index('room_session_type_events').on(t.roomId, t.sessionId, t.type, t.sequence)]);
 
 export const progressReports = sqliteTable('progress_reports', {
   taskId: text('task_id').primaryKey().references((): AnySQLiteColumn => tasks.id),
@@ -149,11 +156,15 @@ export const commanderGoals = sqliteTable('commander_goals', {
   rootTurnOutcome: text('root_turn_outcome').$type<NonNullable<CommanderGoalState['rootTurnOutcome']>>(),
   completedSubtasks: integer('completed_subtasks'),
   totalSubtasks: integer('total_subtasks'),
+  archivedAt: integer('archived_at'),
   updatedAt: integer('updated_at').notNull(),
 });
 
 export const runtimeSettings = sqliteTable('runtime_settings', {
   singleton: integer('singleton').primaryKey(),
+  workerTurnBudget: integer('worker_turn_budget').notNull().default(0),
+  workerInputTokenBudget: integer('worker_input_token_budget').notNull().default(0),
+  workerRepeatLimit: integer('worker_repeat_limit').notNull().default(3),
   maxConcurrency: integer('max_concurrency').notNull(),
   defaultWorkspace: text('default_workspace').notNull(),
   defaultWorkerModel: text('default_worker_model').notNull(),

@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Task } from '@pixel-net-cafe/shared';
-import { client } from '../api/client';
+import { ApiRequestError, client, type TaskInput } from '../api/client';
 import { errorText, useRequest } from '../api/useRequest';
 import { recordTask, useConnectionStore, useEntityStore } from '../stores/domain';
 import { useRoomSelection } from '../stores/roomSelection';
@@ -31,11 +31,26 @@ export function TaskActions({ task }: { task: Task }) {
   </div>;
 }
 
+type DispatchAttempt = { input: string; key: string } | null;
+
+export async function dispatchFromForm(attempt: { current: DispatchAttempt }, roomId: string, input: TaskInput, commander: boolean) {
+  const identity = JSON.stringify([roomId, input]);
+  if (attempt.current?.input !== identity) attempt.current = { input: identity, key: crypto.randomUUID() };
+  try {
+    const task = await client.dispatch({ ...input, idempotencyKey: attempt.current.key }, commander);
+    attempt.current = null;
+    return task;
+  } catch (error) {
+    if (error instanceof ApiRequestError) attempt.current = null;
+    throw error;
+  }
+}
+
 export function TaskForm({ commander = false, onCreated }: { commander?: boolean; onCreated?: (task: Task) => void }) {
   const defaults = useEntityStore((s) => s.runtimeSettings);
   const live = useConnectionStore((s) => s.status === 'connected');
   const [saving, setSaving] = useState(false);
-  const attempt = useRef<{ input:string; key:string } | null>(null);
+  const attempt = useRef<DispatchAttempt>(null);
   const roomId = useRoomSelection((s) => s.id);
   const [receipt, setReceipt] = useState<{ roomId: string; taskId: string } | null>(null);
   const [error, setError] = useState('');
@@ -44,7 +59,7 @@ export function TaskForm({ commander = false, onCreated }: { commander?: boolean
   const loadTask = useMemo(() => taskId ? () => client.task(taskId) : null, [taskId]);
   const savedTask = useRequest(live && !liveTask ? loadTask : null, 'history').value;
   const task = liveTask ?? savedTask;
-  const result = task ? task.title + ' · ' + taskLabel(task)
+  const result = task ? task.title + ' · ' + taskLabel(task) + (task.archivedAt != null ? ' · 已归档' : '')
     : taskId ? '正在同步任务状态…' : error;
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -60,10 +75,7 @@ export function TaskForm({ commander = false, onCreated }: { commander?: boolean
         requestedModel: read('model') || null, requestedReasoningEffort: read('effort') || null,
         mode: read('mode') === 'review' ? 'review' : 'change',
       } as const;
-      const identity = JSON.stringify([roomId,input]);
-      if (attempt.current?.input !== identity) attempt.current = { input:identity, key:crypto.randomUUID() };
-      const task = await client.dispatch({...input,idempotencyKey:attempt.current.key}, commander);
-      attempt.current = null;
+      const task = await dispatchFromForm(attempt, roomId, input, commander);
       recordTask(task);
       form.reset();
       setReceipt({ roomId, taskId: task.id });
